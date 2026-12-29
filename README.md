@@ -3,10 +3,16 @@
 Node + Playwright. **One dependency** (`playwright`); the HTTP API is built on
 the standard `node:http` module.
 
+The pipeline collects **company names** (builders, developers, agencies) from
+Indian property portals and business directories, then cleans and de-duplicates
+them. Fetches are paced per source so bulk runs stay slow enough to avoid
+hammering a site.
+
 ```bash
 npm install          # also installs Chromium via postinstall
 npm start            # API on http://localhost:5174
 npm run dev          # same, with --watch
+npm test             # throttle, retry, and local company-name scrape tests
 ```
 
 Environment: `PORT` (default `5174`), `OUT_DIR` (default `./output`).
@@ -18,6 +24,8 @@ Environment: `PORT` (default `5174`), `OUT_DIR` (default `./output`).
 | `src/runner.js` | the scraper core — `ScrapeRun` + `rebuild()`. Drives both the CLI and the API. |
 | `src/server.js` | HTTP API, including the SSE progress stream |
 | `src/index.js` | CLI front-end |
+| `src/settings.js` | per-run throttle defaults and clamping |
+| `src/throttle.js` | per-source limiter, backoff, Retry-After, block detection |
 | `src/sites.js` | **the one file to edit** — per-source URL candidates, selectors, ready selectors |
 | `src/extract.js` | JSON-LD / microdata / selector / heuristic extraction |
 | `src/netharvest.js` | XHR-JSON and inline-state harvesting |
@@ -39,6 +47,25 @@ Written to `output/`:
 | `raw.jsonl` | every raw hit, appended live — a crashed run still leaves usable data |
 | `probe/` | HTML + screenshot + match report per source (`--probe` only) |
 
+`companies.txt` and `GET /api/export.txt` are the names-only bulk downloads.
+
+## Polite fetching
+
+Each source has its own limiter:
+
+- **Concurrency** is per source (default **1** in-flight request).
+- A **random delay** between `minDelayMs` and `maxDelayMs` spaces request starts
+  to that source (default 2500–5500 ms).
+- A global cap (default 4) limits pages in flight across every source.
+- **429 / 403 / 5xx** and transient network errors retry with exponential
+  backoff, honouring `Retry-After` when the site sends it.
+- Captcha, “Access Denied”, and similar block pages are **not** retried and
+  **not** solved. The source is marked paused, remaining pages for it are
+  skipped, and the rest of the run continues.
+- After `maxRetries` failed 429s, that source is paused the same way.
+
+This tool does not attempt to get around bot protection.
+
 ## CLI
 
 ```
@@ -46,8 +73,12 @@ Written to `output/`:
 --cities <list>    comma list                                  (default: 30 built-in)
 --categories <l>   agents,builders,dealers,services            (default: all)
 --pages <n>        pages per city per category                 (default: 2)
---concurrency <n>  parallel tabs                               (default: 3)
---delay <ms>       polite delay between pages                  (default: 1500)
+--concurrency <n>  in-flight requests per source               (default: 1)
+--delay <ms>       legacy delay; used as minDelayMs when min/max are omitted
+--min-delay <ms>   minimum delay between requests to one source (default: 2500)
+--max-delay <ms>   maximum delay between requests to one source (default: 5500)
+--max-pages-per-source <n>  cap on page loads from one source  (default: 500)
+--max-retries <n>  retries on 429/403/5xx/network errors       (default: 3)
 --limit <n>        stop after n unique companies
 --include <list>   company,unknown,person,project              (default: company,unknown)
 --strict           require a real-estate keyword in the name itself
@@ -64,6 +95,7 @@ Written to `output/`:
 node src/index.js --list
 node src/index.js --probe --sites indiamart,sulekha
 node src/index.js --sites directories --cities Delhi,Mumbai,Pune --pages 5
+node src/index.js --sites sulekha,indiamart --cities Delhi,Mumbai --pages 8 --concurrency 1 --min-delay 3000 --max-delay 6000
 node src/index.js --rebuild --include company
 ```
 
@@ -73,8 +105,9 @@ node src/index.js --rebuild --include company
 
 | Method & path | Does |
 |---|---|
-| `GET /api/health` | liveness + whether any data is saved |
-| `GET /api/sites` | sources with categories and measured status |
+| `GET /api/health` | liveness + whether any data is saved + scrape defaults |
+| `GET /api/defaults` | conservative scrape-setting defaults for the UI |
+| `GET /api/sites` | sources with categories, measured status, and defaults |
 | `GET /api/cities` | the built-in city list |
 | `POST /api/scrape` | start a run (409 if one is already going) |
 | `GET /api/stream` | **SSE** — snapshot, then live log + progress events |
@@ -86,7 +119,10 @@ node src/index.js --rebuild --include company
 | `GET /api/export.txt` | filtered names-only download |
 | `GET /api/raw-stats` | raw counts by strategy, by source, and what each entity type would yield |
 
-`POST /api/scrape` body:
+### `POST /api/scrape` contract
+
+Existing fields still work. New throttle fields are optional; omitted values
+get the defaults below.
 
 ```json
 {
@@ -94,7 +130,11 @@ node src/index.js --rebuild --include company
   "cities": ["Delhi", "Mumbai"],
   "categories": ["agents", "builders"],
   "pages": 3,
-  "concurrency": 4,
+  "concurrency": 1,
+  "minDelayMs": 2500,
+  "maxDelayMs": 5500,
+  "maxPagesPerSource": 500,
+  "maxRetries": 3,
   "delay": 1500,
   "limit": 500,
   "include": ["company", "unknown"],
@@ -104,7 +144,36 @@ node src/index.js --rebuild --include company
 }
 ```
 
-Values are clamped server-side (pages ≤ 50, concurrency ≤ 8, delay ≤ 20s).
+| Field | Meaning | Default | Clamp |
+|---|---|---|---|
+| `pages` | result pages per city per category | 2 | 1–50 |
+| `concurrency` | in-flight requests **per source** | 1 | 1–4 |
+| `minDelayMs` | minimum random delay between requests to one source | 2500 | 0–60000 |
+| `maxDelayMs` | maximum random delay between requests to one source | 5500 | 0–60000 |
+| `maxPagesPerSource` | hard cap on page loads from one source in this run | 500 | 1–5000 |
+| `maxRetries` | retries after 429/403/5xx or a transient network error | 3 | 0–8 |
+| `delay` | legacy single delay; used only when `minDelayMs` and `maxDelayMs` are both omitted. Sets `minDelayMs = delay` and `maxDelayMs = delay × 1.4` | — | 0–60000 |
+
+If `minDelayMs` / `maxDelayMs` are sent, they win over `delay`. An inverted
+range is swapped. `POST /api/scrape` responds `202` with `{ id, progress, jobs, settings }`
+where `settings` is the clamped pace actually used. Progress events also carry
+`progress.settings` and per-source `siteStatus[id].paused` / `pauseReason`.
+
+`GET /api/defaults` returns:
+
+```json
+{
+  "defaults": {
+    "pages": 2,
+    "concurrency": 1,
+    "minDelayMs": 2500,
+    "maxDelayMs": 5500,
+    "maxPagesPerSource": 500,
+    "maxRetries": 3,
+    "globalConcurrency": 4
+  }
+}
+```
 
 ## Tuning a source after a redesign
 

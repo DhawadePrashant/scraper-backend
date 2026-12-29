@@ -4,9 +4,13 @@
  * Everything that used to live in index.js as module-level state now lives in a
  * ScrapeRun instance, so several runs can exist in one process and a caller can
  * subscribe to progress or stop a run mid-flight.
+ *
+ * Fetching is paced per source: low concurrency, a random delay between
+ * requests, exponential backoff on 429/403/5xx, and an automatic pause when a
+ * source starts returning captcha or block pages.
  */
 import path from 'node:path';
-import { launchBrowser, newContext, autoScroll, dismissPopups, jitter, sleep } from './browser.js';
+import { launchBrowser, newContext, autoScroll, dismissPopups, sleep } from './browser.js';
 import { extractNames, readResultCount } from './extract.js';
 import { refine } from './filter.js';
 import { ENTITY_TYPES } from './classify.js';
@@ -14,6 +18,16 @@ import { attachNetworkHarvester, harvestInlineState, harvestJson } from './netha
 import { SITES, resolveSites } from './sites.js';
 import { citiesByName } from './cities.js';
 import { writeCSV, writeJSON, writeTXT, RawLog, readRawLog } from './store.js';
+import { normalizeScrapeOptions, SCRAPE_DEFAULTS } from './settings.js';
+import {
+  SourceLimiter,
+  Semaphore,
+  looksBlocked,
+  isRetryableStatus,
+  isTransientError,
+  parseRetryAfter,
+  withRetries
+} from './throttle.js';
 import fs from 'node:fs';
 
 export const CSV_COLUMNS = ['sr', 'company_name', 'entity_type', 'sources', 'cities', 'category', 'keyword_match', 'times_seen'];
@@ -22,9 +36,14 @@ export const DEFAULTS = {
   sites: 'all',
   cities: null,
   categories: null,
-  pages: 2,
-  concurrency: 3,
-  delay: 1500,
+  pages: SCRAPE_DEFAULTS.pages,
+  concurrency: SCRAPE_DEFAULTS.concurrency,
+  delay: SCRAPE_DEFAULTS.minDelayMs,
+  minDelayMs: SCRAPE_DEFAULTS.minDelayMs,
+  maxDelayMs: SCRAPE_DEFAULTS.maxDelayMs,
+  maxPagesPerSource: SCRAPE_DEFAULTS.maxPagesPerSource,
+  maxRetries: SCRAPE_DEFAULTS.maxRetries,
+  globalConcurrency: SCRAPE_DEFAULTS.globalConcurrency,
   limit: Infinity,
   strict: false,
   include: ['company', 'unknown'],
@@ -35,11 +54,7 @@ export const DEFAULTS = {
   out: null
 };
 
-function looksBlocked(html, title) {
-  return /access denied|are you a human|captcha|unusual traffic|request blocked|cf-browser-verification|enable javascript and cookies|security alert/i.test(
-    (title || '') + ' ' + html.slice(0, 4000)
-  );
-}
+export { looksBlocked };
 
 export function toRows(companies) {
   return companies.map((c, i) => ({
@@ -56,10 +71,14 @@ export function toRows(companies) {
 
 export class ScrapeRun {
   constructor(options = {}) {
-    const o = { ...DEFAULTS, ...options };
+    const pace = normalizeScrapeOptions(options);
+    const o = { ...DEFAULTS, ...options, ...pace };
     this.opts = o;
     this.outDir = path.resolve(o.out || path.resolve(process.cwd(), 'output'));
-    this.siteIds = resolveSites(o.sites);
+    this.siteMap = o.siteMap || SITES;
+    this.siteIds = o.siteMap
+      ? resolveSitesFromMap(o.sites, o.siteMap)
+      : resolveSites(o.sites);
     this.cities = citiesByName(Array.isArray(o.cities) ? o.cities : o.cities ? String(o.cities).split(',') : null);
     this.wantedCats = Array.isArray(o.categories) ? o.categories
       : o.categories ? String(o.categories).split(',').map((s) => s.trim()) : null;
@@ -67,18 +86,21 @@ export class ScrapeRun {
     this.limit = Number.isFinite(o.limit) ? o.limit : Infinity;
 
     this.rawRows = [];
-    this.byType = {};                   // live entity breakdown, from the same refine pass
-    this.stats = { visited: 0, ok: 0, empty: 0, failed: 0, raw: 0, blocked: 0 };
-    this.siteStatus = {};               // per-site outcome, for the UI
+    this.byType = {};
+    this.stats = { visited: 0, ok: 0, empty: 0, failed: 0, raw: 0, blocked: 0, skipped: 0, retries: 0 };
+    this.siteStatus = {};
+    this.pausedSites = new Map();     // siteId -> reason
+    this.pagesBySite = {};            // siteId -> page loads attempted
     this.jobs = this.buildJobs();
     this.done = 0;
     this.unique = 0;
-    this.state = 'idle';                // idle | running | stopping | done | error
+    this.state = 'idle';
     this.stopRequested = false;
     this.listeners = new Set();
     this.startedAt = null;
     this.finishedAt = null;
     this.rawLog = null;
+    this.limiters = {};
   }
 
   /* ----------------------------- events ----------------------------- */
@@ -87,6 +109,18 @@ export class ScrapeRun {
     for (const fn of this.listeners) { try { fn(event); } catch { /* listener's problem */ } }
   }
   log(level, message) { this.emit({ type: 'log', level, message, at: Date.now() }); }
+
+  settings() {
+    return {
+      pages: this.opts.pages,
+      concurrency: this.opts.concurrency,
+      minDelayMs: this.opts.minDelayMs,
+      maxDelayMs: this.opts.maxDelayMs,
+      maxPagesPerSource: this.opts.maxPagesPerSource,
+      maxRetries: this.opts.maxRetries,
+      globalConcurrency: this.opts.globalConcurrency
+    };
+  }
 
   progress() {
     return {
@@ -97,6 +131,7 @@ export class ScrapeRun {
       byType: this.byType,
       stats: this.stats,
       siteStatus: this.siteStatus,
+      settings: this.settings(),
       startedAt: this.startedAt,
       finishedAt: this.finishedAt,
       elapsedMs: this.startedAt ? (this.finishedAt || Date.now()) - this.startedAt : 0
@@ -109,11 +144,9 @@ export class ScrapeRun {
   buildJobs() {
     const jobs = [];
     for (const id of this.siteIds) {
-      const site = SITES[id];
+      const site = this.siteMap[id];
       for (const [cat, builders] of Object.entries(site.categories)) {
         if (this.wantedCats && !this.wantedCats.includes(cat)) continue;
-        // A national source ignores the city in its URL, so fetching it once
-        // per city would just re-download the same page N times.
         const cities = site.national ? this.cities.slice(0, 1) : this.cities;
         const pages = site.national ? 1 : (this.opts.probe ? 1 : this.opts.pages);
         for (const city of cities) {
@@ -131,16 +164,104 @@ export class ScrapeRun {
   }
 
   noteSite(siteId, outcome) {
-    const s = (this.siteStatus[siteId] ||= { ok: 0, empty: 0, blocked: 0, failed: 0, names: 0 });
-    if (outcome.blocked) s.blocked++;
+    const s = (this.siteStatus[siteId] ||= {
+      ok: 0, empty: 0, blocked: 0, failed: 0, skipped: 0, names: 0, paused: false, pauseReason: null
+    });
+    if (outcome.skipped) s.skipped++;
+    else if (outcome.blocked) s.blocked++;
     else if (outcome.error) s.failed++;
     else if (outcome.count > 0) { s.ok++; s.names += outcome.count; }
     else s.empty++;
+    if (this.pausedSites.has(siteId)) {
+      s.paused = true;
+      s.pauseReason = this.pausedSites.get(siteId);
+    }
+  }
+
+  pauseSite(siteId, reason) {
+    if (this.pausedSites.has(siteId)) return;
+    this.pausedSites.set(siteId, reason);
+    const s = (this.siteStatus[siteId] ||= {
+      ok: 0, empty: 0, blocked: 0, failed: 0, skipped: 0, names: 0, paused: false, pauseReason: null
+    });
+    s.paused = true;
+    s.pauseReason = reason;
+    this.log('warn', `${siteId} paused: ${reason}. Remaining pages for this source will be skipped.`);
+  }
+
+  skipReason(siteId) {
+    if (this.pausedSites.has(siteId)) return this.pausedSites.get(siteId);
+    const used = this.pagesBySite[siteId] || 0;
+    if (used >= this.opts.maxPagesPerSource) {
+      return `reached maxPagesPerSource (${this.opts.maxPagesPerSource})`;
+    }
+    return null;
+  }
+
+  limiterFor(siteId) {
+    if (!this.limiters[siteId]) {
+      this.limiters[siteId] = new SourceLimiter({
+        concurrency: this.opts.concurrency,
+        minDelayMs: this.opts.minDelayMs,
+        maxDelayMs: this.opts.maxDelayMs
+      });
+    }
+    return this.limiters[siteId];
   }
 
   /* ---------------------------- scraping ---------------------------- */
+  async fetchWithRetry(page, url, site, siteId) {
+    const result = await withRetries(async () => {
+      try {
+        const resp = await page.goto(url, { waitUntil: site.waitFor || 'domcontentloaded', timeout: 35000 });
+        const status = resp?.status() ?? 0;
+        const headers = resp?.headers() || {};
+        const html = await page.content().catch(() => '');
+        const title = await page.title().catch(() => '');
+        const blocked = looksBlocked(html, title);
+        const retryAfterMs = parseRetryAfter(headers['retry-after']);
+
+        // 429 is a rate-limit, not a captcha. Back off and retry; pause only
+        // after maxRetries is exhausted (handled by the caller).
+        if (status === 429) {
+          return { retry: true, resp, status, blocked: false, html, title, retryAfterMs };
+        }
+
+        // Captcha / WAF pages are not retried — retrying would hammer the source.
+        if (blocked) return { retry: false, resp, status, blocked: true, html, title };
+
+        if (isRetryableStatus(status)) {
+          return {
+            retry: true,
+            resp,
+            status,
+            blocked: false,
+            html,
+            title,
+            retryAfterMs
+          };
+        }
+        return { retry: false, resp, status, blocked: false, html, title };
+      } catch (err) {
+        if (isTransientError(err)) return { retry: true, error: err, status: 0 };
+        throw err;
+      }
+    }, {
+      maxRetries: this.opts.maxRetries,
+      onRetry: ({ attempt, maxRetries, wait, status, error }) => {
+        this.stats.retries++;
+        const why = error ? error.message.split('\n')[0] : `HTTP ${status}`;
+        this.log('warn', `${siteId}: ${why} on ${url} — retry ${attempt}/${maxRetries} after ${wait}ms`);
+      }
+    });
+
+    if (result.error) throw result.error;
+    return result;
+  }
+
   async scrapeJob(ctx, job) {
     const { site, builders, city, page: pageNo, category, siteId } = job;
+    const limiter = this.limiterFor(siteId);
     const page = await ctx.newPage();
     page.setDefaultTimeout(35000);
     const net = attachNetworkHarvester(page);
@@ -148,29 +269,47 @@ export class ScrapeRun {
     let usedUrl = null;
     let lastStatus = 0;
 
-    const goto = async (url) => {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          return await page.goto(url, { waitUntil: site.waitFor || 'domcontentloaded', timeout: 35000 });
-        } catch (e) {
-          if (attempt === 1 || !/ERR_HTTP2|ERR_CONNECTION|ERR_NETWORK|timeout|ERR_EMPTY_RESPONSE/i.test(e.message)) throw e;
-          await sleep(2500);
-        }
-      }
-    };
-
     try {
       for (let ci = 0; ci < builders.length; ci++) {
         const url = builders[ci](city, pageNo);
         usedUrl = url;
         const isLast = ci === builders.length - 1;
 
-        let resp;
-        try { resp = await goto(url); }
-        catch (e) { if (isLast) throw e; else continue; }
+        let fetched;
+        try {
+          fetched = await limiter.run(() => this.fetchWithRetry(page, url, site, siteId));
+        } catch (e) {
+          if (isLast) throw e;
+          continue;
+        }
 
         this.stats.visited++;
-        lastStatus = resp?.status() ?? 0;
+        lastStatus = fetched.status ?? 0;
+
+        if (fetched.blocked) {
+          this.stats.blocked++;
+          if (this.opts.probe) await this.dumpProbe(page, siteId, url, fetched.html || '', 'BLOCKED (site refused automated access)');
+          // A captcha or block page is a source-level signal. Trying the next
+          // URL candidate would just hit the same wall.
+          return { found: [], usedUrl, status: lastStatus, blocked: true, pauseReason: 'captcha or block page' };
+        }
+
+        if (lastStatus === 429) {
+          this.stats.blocked++;
+          return {
+            found: [], usedUrl, status: lastStatus, blocked: true,
+            pauseReason: 'rate limited (HTTP 429) after retries'
+          };
+        }
+
+        if (lastStatus === 403) {
+          this.stats.blocked++;
+          return {
+            found: [], usedUrl, status: lastStatus, blocked: true,
+            pauseReason: 'HTTP 403 after retries'
+          };
+        }
+
         if (lastStatus >= 400 && !isLast) continue;
 
         await dismissPopups(page);
@@ -182,13 +321,12 @@ export class ScrapeRun {
         if (site.scroll) await autoScroll(page, { rounds: site.scrollRounds || 12 });
         await sleep(800);
 
-        const html = await page.content().catch(() => '');
-        const title = await page.title().catch(() => '');
+        const html = fetched.html || await page.content().catch(() => '');
+        const title = fetched.title || await page.title().catch(() => '');
         if (looksBlocked(html, title)) {
           this.stats.blocked++;
           if (this.opts.probe) await this.dumpProbe(page, siteId, url, html, 'BLOCKED (site refused automated access)');
-          if (!isLast) continue;
-          return { found: [], usedUrl, status: lastStatus, blocked: true };
+          return { found: [], usedUrl, status: lastStatus, blocked: true, pauseReason: 'captcha or block page' };
         }
 
         const dom = await extractNames(page, site);
@@ -243,12 +381,31 @@ export class ScrapeRun {
     return companies;
   }
 
+  recordJob(job, res, outcome) {
+    const current = refine(this.rawRows, { strict: this.opts.strict, include: this.include });
+    this.unique = current.length;
+    this.byType = current.reduce((a, c) => { a[c.entity_type] = (a[c.entity_type] || 0) + 1; return a; }, {});
+    this.done++;
+    this.noteSite(job.siteId, { blocked: res.blocked, error: res.error, skipped: res.skipped, count: res.found.length });
+
+    const label = `${job.siteId}/${job.category}/${job.city.name}/p${job.page}`;
+    this.log(res.error ? 'error' : (res.blocked || res.skipped) ? 'warn' : 'info', `${label} — ${outcome}`);
+    this.emit({
+      type: 'progress',
+      progress: this.progress(),
+      job: { siteId: job.siteId, category: job.category, city: job.city.name, page: job.page },
+      outcome
+    });
+  }
+
   /* -------------------------------- run -------------------------------- */
   async run() {
     this.state = 'running';
     this.startedAt = Date.now();
     this.emit({ type: 'start', progress: this.progress(), sites: this.siteIds, cities: this.cities.map((c) => c.name) });
+    const pace = this.settings();
     this.log('info', `${this.jobs.length} jobs | ${this.siteIds.length} sites | ${this.cities.length} cities | ${this.opts.probe ? 1 : this.opts.pages} page(s) each`);
+    this.log('info', `Pace: concurrency ${pace.concurrency}/source, delay ${pace.minDelayMs}-${pace.maxDelayMs}ms, maxPagesPerSource ${pace.maxPagesPerSource}, maxRetries ${pace.maxRetries}, global ${pace.globalConcurrency}`);
 
     if (this.opts.resume) {
       const prior = readRawLog(path.join(this.outDir, 'raw.jsonl'));
@@ -260,44 +417,56 @@ export class ScrapeRun {
     let browser;
     try {
       browser = await launchBrowser({ headful: this.opts.headful, proxy: this.opts.proxy });
-      const contexts = [];
-      for (let i = 0; i < Math.max(1, this.opts.concurrency); i++) contexts.push(await newContext(browser));
+      const globalSem = new Semaphore(this.opts.globalConcurrency);
 
-      let cursor = 0;
-      const worker = async (ctx) => {
-        while (!this.stopRequested) {
-          const i = cursor++;
-          if (i >= this.jobs.length) break;
-          const job = this.jobs[i];
-          const res = await this.scrapeJob(ctx, job);
-          const current = refine(this.rawRows, { strict: this.opts.strict, include: this.include });
-          this.unique = current.length;
-          this.byType = current.reduce((a, c) => { a[c.entity_type] = (a[c.entity_type] || 0) + 1; return a; }, {});
-          this.done++;
-          this.noteSite(job.siteId, { blocked: res.blocked, error: res.error, count: res.found.length });
+      const jobsBySite = new Map(this.siteIds.map((id) => [id, []]));
+      for (const job of this.jobs) jobsBySite.get(job.siteId)?.push(job);
 
-          const label = `${job.siteId}/${job.category}/${job.city.name}/p${job.page}`;
-          const outcome = res.error ? `error: ${res.error}`
-            : res.blocked ? 'blocked by site'
-            : `${res.found.length} names`;
-          this.log(res.error ? 'error' : res.blocked ? 'warn' : 'info', `${label} — ${outcome}`);
-          this.emit({
-            type: 'progress',
-            progress: this.progress(),
-            job: { siteId: job.siteId, category: job.category, city: job.city.name, page: job.page },
-            outcome
-          });
+      const runSite = async (siteId) => {
+        const jobs = jobsBySite.get(siteId) || [];
+        const workers = Math.max(1, this.opts.concurrency);
+        const contexts = [];
+        for (let i = 0; i < workers; i++) contexts.push(await newContext(browser));
 
-          if (this.unique >= this.limit) {
-            this.stopRequested = true;
-            this.log('info', `Reached the limit of ${this.limit} companies — stopping.`);
-            break;
+        let cursor = 0;
+        const worker = async (ctx) => {
+          while (!this.stopRequested) {
+            const i = cursor++;
+            if (i >= jobs.length) break;
+            const job = jobs[i];
+
+            const skip = this.skipReason(siteId);
+            if (skip) {
+              this.stats.skipped++;
+              this.recordJob(job, { found: [], skipped: true }, `skipped (${skip})`);
+              continue;
+            }
+
+            this.pagesBySite[siteId] = (this.pagesBySite[siteId] || 0) + 1;
+            const res = await globalSem.run(() => this.scrapeJob(ctx, job));
+
+            if (res.blocked) {
+              this.pauseSite(siteId, res.pauseReason || 'captcha or block page');
+            }
+
+            const outcome = res.error ? `error: ${res.error}`
+              : res.blocked ? `blocked by site (${res.pauseReason || 'captcha or block page'})`
+              : `${res.found.length} names`;
+            this.recordJob(job, res, outcome);
+
+            if (this.unique >= this.limit) {
+              this.stopRequested = true;
+              this.log('info', `Reached the limit of ${this.limit} companies — stopping.`);
+              break;
+            }
           }
-          await jitter(this.opts.delay);
-        }
+        };
+
+        await Promise.all(contexts.map((c) => worker(c)));
+        await Promise.all(contexts.map((c) => c.close().catch(() => {})));
       };
 
-      await Promise.all(contexts.map((c) => worker(c)));
+      await Promise.all(this.siteIds.map((id) => runSite(id)));
       await browser.close().catch(() => {});
       await this.rawLog.close();
 
@@ -317,6 +486,15 @@ export class ScrapeRun {
       throw err;
     }
   }
+}
+
+function resolveSitesFromMap(arg, siteMap) {
+  const ids = Object.keys(siteMap);
+  if (!arg || arg === 'all') return ids;
+  const want = String(arg).split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const unknown = want.filter((w) => !ids.includes(w));
+  if (unknown.length) throw new Error(`Unknown site(s): ${unknown.join(', ')}. Valid: ${ids.join(', ')}`);
+  return want;
 }
 
 /** Re-filter a previous run's raw.jsonl without touching the network. */
