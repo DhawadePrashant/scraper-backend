@@ -1,0 +1,285 @@
+/**
+ * HTTP API over the scraper. Zero dependencies beyond Playwright - the node
+ * http module is plenty for a local control panel, and it keeps the backend's
+ * install footprint to exactly one package.
+ */
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { SITES, SITE_IDS, PORTALS, DIRECTORIES } from './sites.js';
+import { CITIES } from './cities.js';
+import { ENTITY_TYPES } from './classify.js';
+import { ScrapeRun, rebuild, toRows, CSV_COLUMNS } from './runner.js';
+import { readRawLog } from './store.js';
+import { refine } from './filter.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const OUT = path.resolve(ROOT, process.env.OUT_DIR || 'output');
+const PORT = Number(process.env.PORT || 5174);
+
+/** What the last live probe found, so the UI can warn before a pointless run. */
+const SITE_HEALTH = {
+  magicbricks: { status: 'working', yield: 'high',     detail: 'Search-results pages; names from embedded state + XHR JSON.' },
+  nobroker:    { status: 'working', yield: 'high',     detail: 'Project pages; developer names from XHR JSON.' },
+  sulekha:     { status: 'working', yield: 'good',     detail: 'JSON-LD structured data.' },
+  indiamart:   { status: 'working', yield: 'good',     detail: 'City category pages, server-rendered.' },
+  commonfloor: { status: 'working', yield: 'moderate', detail: 'JSON-LD on the city agents page.' },
+  tradeindia:  { status: 'working', yield: 'low',      detail: 'Client-rendered; only /manufacturers/* answers 200.' },
+  '99acres':   { status: 'blocked', yield: 'none',     detail: 'Akamai "Access Denied" at the CDN edge.' },
+  squareyards: { status: 'blocked', yield: 'none',     detail: 'Akamai "Access Denied" at the CDN edge.' },
+  housing:     { status: 'blocked', yield: 'none',     detail: 'Returns a "Security Alert" bot-detection page.' },
+  justdial:    { status: 'blocked', yield: 'none',     detail: 'ERR_HTTP2_PROTOCOL_ERROR on every request.' }
+};
+
+/* ------------------------------ run registry ------------------------------ */
+let nextId = 1;
+const runs = new Map();      // id -> { run, logs }
+
+function register(run) {
+  const id = String(nextId++);
+  const entry = { id, run, logs: [], options: run.opts };
+  run.on((e) => {
+    if (e.type === 'log') {
+      entry.logs.push(e);
+      if (entry.logs.length > 2000) entry.logs.splice(0, entry.logs.length - 2000);
+    }
+  });
+  runs.set(id, entry);
+  // Keep at most 10 runs in memory.
+  if (runs.size > 10) {
+    for (const [k, v] of runs) {
+      if (v.run.state !== 'running' && v.run.state !== 'stopping') { runs.delete(k); break; }
+    }
+  }
+  return entry;
+}
+
+const activeRun = () => [...runs.values()].find((r) => r.run.state === 'running' || r.run.state === 'stopping');
+
+/* -------------------------------- helpers -------------------------------- */
+const json = (res, code, body) => {
+  const payload = JSON.stringify(body);
+  res.writeHead(code, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+    'Cache-Control': 'no-store'
+  });
+  res.end(payload);
+};
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', (c) => {
+      data += c;
+      if (data.length > 1e6) { reject(new Error('Request body too large')); req.destroy(); }
+    });
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try { resolve(JSON.parse(data)); } catch { reject(new Error('Body is not valid JSON')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+const csvCell = (v) => {
+  const s = v == null ? '' : String(v);
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
+/** Load whatever the last run produced, straight off disk. */
+function loadCompanies() {
+  const f = path.join(OUT, 'companies.json');
+  if (!fs.existsSync(f)) return [];
+  try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return []; }
+}
+
+function filterCompanies(list, q) {
+  const search = (q.search || '').trim().toLowerCase();
+  const source = q.source && q.source !== 'all' ? q.source : null;
+  const city = q.city && q.city !== 'all' ? q.city : null;
+  const type = q.entity_type && q.entity_type !== 'all' ? q.entity_type : null;
+  const kw = q.keyword_only === 'true';
+
+  return list.filter((c) => {
+    if (search && !c.company.toLowerCase().includes(search)) return false;
+    if (source && !c.sources.includes(source)) return false;
+    if (city && !c.cities.includes(city)) return false;
+    if (type && c.entity_type !== type) return false;
+    if (kw && !c.keyword_match) return false;
+    return true;
+  });
+}
+
+/* --------------------------------- routes --------------------------------- */
+const routes = {
+  'GET /api/health': (req, res) => json(res, 200, { ok: true, outDir: OUT, hasData: fs.existsSync(path.join(OUT, 'companies.json')) }),
+
+  'GET /api/sites': (req, res) => json(res, 200, {
+    sites: SITE_IDS.map((id) => ({
+      id,
+      label: SITES[id].label,
+      kind: SITES[id].kind,
+      categories: Object.keys(SITES[id].categories),
+      note: SITES[id].note || null,
+      ...(SITE_HEALTH[id] || { status: 'unknown', yield: 'unknown', detail: '' })
+    })),
+    groups: { portals: PORTALS, directories: DIRECTORIES },
+    entityTypes: ENTITY_TYPES
+  }),
+
+  'GET /api/cities': (req, res) => json(res, 200, { cities: CITIES }),
+
+  'POST /api/scrape': async (req, res) => {
+    if (activeRun()) return json(res, 409, { error: 'A scrape is already running. Stop it first.' });
+    const body = await readBody(req);
+
+    const opts = {
+      sites: Array.isArray(body.sites) && body.sites.length ? body.sites.join(',') : 'all',
+      cities: Array.isArray(body.cities) && body.cities.length ? body.cities : null,
+      categories: Array.isArray(body.categories) && body.categories.length ? body.categories : null,
+      pages: Math.min(50, Math.max(1, Number(body.pages) || 2)),
+      concurrency: Math.min(8, Math.max(1, Number(body.concurrency) || 3)),
+      delay: Math.min(20000, Math.max(0, Number(body.delay) ?? 1500)),
+      limit: body.limit ? Math.max(1, Number(body.limit)) : Infinity,
+      strict: !!body.strict,
+      include: Array.isArray(body.include) && body.include.length ? body.include : ['company', 'unknown'],
+      probe: !!body.probe,
+      resume: !!body.resume,
+      out: OUT
+    };
+
+    let entry;
+    try {
+      entry = register(new ScrapeRun(opts));
+    } catch (e) {
+      return json(res, 400, { error: e.message });
+    }
+    entry.run.run().catch(() => { /* state already records the failure */ });
+    json(res, 202, { id: entry.id, progress: entry.run.progress(), jobs: entry.run.jobs.length });
+  },
+
+  'GET /api/runs': (req, res) => json(res, 200, {
+    runs: [...runs.values()].map((r) => ({ id: r.id, ...r.run.progress() })),
+    activeId: activeRun()?.id || null
+  }),
+
+  'POST /api/stop': (req, res) => {
+    const a = activeRun();
+    if (!a) return json(res, 404, { error: 'Nothing is running.' });
+    a.run.stop();
+    json(res, 200, { id: a.id, progress: a.run.progress() });
+  },
+
+  'POST /api/rebuild': async (req, res) => {
+    const body = await readBody(req);
+    const include = Array.isArray(body.include) && body.include.length ? body.include : ['company', 'unknown'];
+    const { rawCount, companies } = rebuild({ out: OUT, strict: !!body.strict, include });
+    json(res, 200, { rawCount, count: companies.length });
+  },
+
+  'GET /api/companies': (req, res, url) => {
+    const q = Object.fromEntries(url.searchParams);
+    const all = loadCompanies();
+    const filtered = filterCompanies(all, q);
+    const page = Math.max(1, Number(q.page) || 1);
+    const size = Math.min(500, Math.max(10, Number(q.size) || 50));
+    const start = (page - 1) * size;
+
+    const sources = [...new Set(all.flatMap((c) => c.sources))].sort();
+    const cities = [...new Set(all.flatMap((c) => c.cities))].sort();
+    const byType = all.reduce((a, c) => { a[c.entity_type] = (a[c.entity_type] || 0) + 1; return a; }, {});
+    const bySource = sources.map((s) => ({ source: s, count: all.filter((c) => c.sources.includes(s)).length }));
+
+    json(res, 200, {
+      total: all.length,
+      matched: filtered.length,
+      page,
+      size,
+      rows: toRows(filtered.slice(start, start + size)),
+      facets: { sources, cities, byType, bySource, keywordMatched: all.filter((c) => c.keyword_match).length }
+    });
+  },
+
+  'GET /api/export.csv': (req, res, url) => {
+    const q = Object.fromEntries(url.searchParams);
+    const rows = toRows(filterCompanies(loadCompanies(), q));
+    const csv = '\ufeff' + CSV_COLUMNS.join(',') + '\n'
+      + rows.map((r) => CSV_COLUMNS.map((c) => csvCell(r[c])).join(',')).join('\n') + '\n';
+    res.writeHead(200, {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="real-estate-companies-${new Date().toISOString().slice(0, 10)}.csv"`
+    });
+    res.end(csv);
+  },
+
+  'GET /api/export.txt': (req, res, url) => {
+    const q = Object.fromEntries(url.searchParams);
+    const names = filterCompanies(loadCompanies(), q).map((c) => c.company);
+    res.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Disposition': `attachment; filename="company-names-${new Date().toISOString().slice(0, 10)}.txt"`
+    });
+    res.end(names.join('\n') + '\n');
+  },
+
+  'GET /api/raw-stats': (req, res) => {
+    const raw = readRawLog(path.join(OUT, 'raw.jsonl'));
+    const byStrategy = raw.reduce((a, r) => { a[r.strategy] = (a[r.strategy] || 0) + 1; return a; }, {});
+    const bySource = raw.reduce((a, r) => { a[r.source] = (a[r.source] || 0) + 1; return a; }, {});
+    const all = ENTITY_TYPES.reduce((a, t) => {
+      a[t] = refine(raw, { include: [t] }).length;
+      return a;
+    }, {});
+    json(res, 200, { rawCount: raw.length, byStrategy, bySource, availableByType: all });
+  }
+};
+
+/* ------------------------------ SSE progress ------------------------------ */
+function stream(req, res, url) {
+  const id = url.searchParams.get('id');
+  const entry = id ? runs.get(id) : activeRun();
+  if (!entry) return json(res, 404, { error: 'No such run.' });
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no'
+  });
+  const send = (e) => res.write(`data: ${JSON.stringify(e)}\n\n`);
+
+  send({ type: 'snapshot', progress: entry.run.progress(), logs: entry.logs.slice(-200), id: entry.id });
+  const off = entry.run.on(send);
+  const keepAlive = setInterval(() => res.write(': ping\n\n'), 15000);
+
+  req.on('close', () => { off(); clearInterval(keepAlive); res.end(); });
+}
+
+/* -------------------------------- server -------------------------------- */
+const server = http.createServer(async (req, res) => {
+  const origin = req.headers.origin;
+  if (origin) res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
+
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  const key = `${req.method} ${url.pathname}`;
+
+  try {
+    if (url.pathname === '/api/stream') return stream(req, res, url);
+    const handler = routes[key];
+    if (!handler) return json(res, 404, { error: `No route for ${key}` });
+    await handler(req, res, url);
+  } catch (err) {
+    if (!res.headersSent) json(res, 500, { error: err.message });
+  }
+});
+
+server.listen(PORT, () => {
+  console.log(`Scraper API listening on http://localhost:${PORT}`);
+  console.log(`Output directory: ${OUT}`);
+});

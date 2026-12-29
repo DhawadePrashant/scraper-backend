@@ -1,0 +1,21 @@
+{
+  "name": "real-estate-scraper-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Headless-browser bulk extractor for real-estate company names from Indian property portals and business directories",
+  "main": "src/server.js",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "scrape": "node src/index.js",
+    "probe": "node src/index.js --probe",
+    "rebuild": "node src/index.js --rebuild",
+    "list": "node src/index.js --list",
+    "postinstall": "playwright install chromium"
+  },
+  "dependencies": {
+    "playwright": "^1.49.0"
+  }
+}
