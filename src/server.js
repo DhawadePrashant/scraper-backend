@@ -13,6 +13,7 @@ import { ENTITY_TYPES } from './classify.js';
 import { ScrapeRun, rebuild, toRows, CSV_COLUMNS } from './runner.js';
 import { readRawLog } from './store.js';
 import { refine } from './filter.js';
+import { normalizeScrapeOptions, publicDefaults } from './settings.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.resolve(ROOT, process.env.OUT_DIR || 'output');
@@ -114,7 +115,14 @@ function filterCompanies(list, q) {
 
 /* --------------------------------- routes --------------------------------- */
 const routes = {
-  'GET /api/health': (req, res) => json(res, 200, { ok: true, outDir: OUT, hasData: fs.existsSync(path.join(OUT, 'companies.json')) }),
+  'GET /api/health': (req, res) => json(res, 200, {
+    ok: true,
+    outDir: OUT,
+    hasData: fs.existsSync(path.join(OUT, 'companies.json')),
+    defaults: publicDefaults()
+  }),
+
+  'GET /api/defaults': (req, res) => json(res, 200, { defaults: publicDefaults() }),
 
   'GET /api/sites': (req, res) => json(res, 200, {
     sites: SITE_IDS.map((id) => ({
@@ -126,7 +134,8 @@ const routes = {
       ...(SITE_HEALTH[id] || { status: 'unknown', yield: 'unknown', detail: '' })
     })),
     groups: { portals: PORTALS, directories: DIRECTORIES },
-    entityTypes: ENTITY_TYPES
+    entityTypes: ENTITY_TYPES,
+    defaults: publicDefaults()
   }),
 
   'GET /api/cities': (req, res) => json(res, 200, { cities: CITIES }),
@@ -135,13 +144,12 @@ const routes = {
     if (activeRun()) return json(res, 409, { error: 'A scrape is already running. Stop it first.' });
     const body = await readBody(req);
 
+    const pace = normalizeScrapeOptions(body);
     const opts = {
       sites: Array.isArray(body.sites) && body.sites.length ? body.sites.join(',') : 'all',
       cities: Array.isArray(body.cities) && body.cities.length ? body.cities : null,
       categories: Array.isArray(body.categories) && body.categories.length ? body.categories : null,
-      pages: Math.min(50, Math.max(1, Number(body.pages) || 2)),
-      concurrency: Math.min(8, Math.max(1, Number(body.concurrency) || 3)),
-      delay: Math.min(20000, Math.max(0, Number(body.delay) ?? 1500)),
+      ...pace,
       limit: body.limit ? Math.max(1, Number(body.limit)) : Infinity,
       strict: !!body.strict,
       include: Array.isArray(body.include) && body.include.length ? body.include : ['company', 'unknown'],
@@ -157,7 +165,12 @@ const routes = {
       return json(res, 400, { error: e.message });
     }
     entry.run.run().catch(() => { /* state already records the failure */ });
-    json(res, 202, { id: entry.id, progress: entry.run.progress(), jobs: entry.run.jobs.length });
+    json(res, 202, {
+      id: entry.id,
+      progress: entry.run.progress(),
+      jobs: entry.run.jobs.length,
+      settings: entry.run.settings()
+    });
   },
 
   'GET /api/runs': (req, res) => json(res, 200, {

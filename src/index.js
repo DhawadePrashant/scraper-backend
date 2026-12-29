@@ -36,8 +36,12 @@ Real-estate company-name scraper (headless Chromium)
   --cities <list>    comma list of cities        (default: all 30 built-in)
   --categories <l>   agents,builders,dealers,services  (default: every category a site has)
   --pages <n>        pages per city per category  (default: 2)
-  --concurrency <n>  parallel browser tabs        (default: 3)
-  --delay <ms>       polite delay between pages   (default: 1500)
+  --concurrency <n>  in-flight requests per source (default: 1)
+  --delay <ms>       legacy polite delay; sets minDelayMs (default: unused)
+  --min-delay <ms>   minimum delay between requests to one source (default: 2500)
+  --max-delay <ms>   maximum delay between requests to one source (default: 5500)
+  --max-pages-per-source <n>  cap on page loads from one source (default: 500)
+  --max-retries <n>  retries on 429/403/5xx/network errors     (default: 3)
   --limit <n>        stop after n unique companies
   --include <list>   entity types to keep: ${ENTITY_TYPES.join(',')}
                      (default: company,unknown - drops individual agents and
@@ -91,9 +95,13 @@ const run = new ScrapeRun({
   sites: args.sites,
   cities: args.cities,
   categories: args.categories,
-  pages: Number(args.pages || 2),
-  concurrency: Math.max(1, Number(args.concurrency || 3)),
-  delay: Number(args.delay || 1500),
+  pages: args.pages,
+  concurrency: args.concurrency,
+  delay: args.delay,
+  minDelayMs: args['min-delay'] ?? args.minDelayMs,
+  maxDelayMs: args['max-delay'] ?? args.maxDelayMs,
+  maxPagesPerSource: args['max-pages-per-source'] ?? args.maxPagesPerSource,
+  maxRetries: args['max-retries'] ?? args.maxRetries,
   limit: args.limit ? Number(args.limit) : Infinity,
   strict: !!args.strict,
   include: INCLUDE,
@@ -105,7 +113,7 @@ const run = new ScrapeRun({
 });
 
 console.log(`Sites: ${run.siteIds.join(', ')}`);
-console.log(`Cities: ${run.cities.length} | Pages/city: ${args.probe ? 1 : run.opts.pages} | Jobs: ${run.jobs.length} | Concurrency: ${run.opts.concurrency}${args.strict ? ' | STRICT' : ''}`);
+console.log(`Cities: ${run.cities.length} | Pages/city: ${args.probe ? 1 : run.opts.pages} | Jobs: ${run.jobs.length} | Concurrency/source: ${run.opts.concurrency} | Delay: ${run.opts.minDelayMs}-${run.opts.maxDelayMs}ms | Retries: ${run.opts.maxRetries}${args.strict ? ' | STRICT' : ''}`);
 console.log('');
 
 run.on((e) => {
@@ -121,7 +129,7 @@ const companies = await run.run();
 const p = run.progress();
 const byType = companies.reduce((a, c) => { a[c.entity_type] = (a[c.entity_type] || 0) + 1; return a; }, {});
 console.log('\n--------------------------------------------------');
-console.log(`Pages visited : ${p.stats.visited}  (ok ${p.stats.ok}, empty ${p.stats.empty}, blocked ${p.stats.blocked}, failed ${p.stats.failed})`);
+console.log(`Pages visited : ${p.stats.visited}  (ok ${p.stats.ok}, empty ${p.stats.empty}, blocked ${p.stats.blocked}, failed ${p.stats.failed}, skipped ${p.stats.skipped || 0}, retries ${p.stats.retries || 0})`);
 console.log(`Raw names     : ${p.stats.raw}`);
 console.log(`Unique companies: ${companies.length}  ${JSON.stringify(byType)}`);
 console.log(`Kept entity types: ${INCLUDE.join(', ')}  (re-filter anytime with --rebuild --include ...)`);
