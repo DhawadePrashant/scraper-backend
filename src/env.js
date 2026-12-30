@@ -25,3 +25,8 @@ if (fs.existsSync(envFile)) {
 }
 
 export const ENV_FILE = envFile;
+
+/** Kept so newer modules can call loadEnv(); the file is already loaded above. */
+export function loadEnv() {
+  return ENV_FILE;
+}

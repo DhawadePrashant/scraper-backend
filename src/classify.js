@@ -1,50 +1,110 @@
 /**
- * Tell a COMPANY apart from an individual agent and from a project/building name.
+ * Conservative company-vs-person classification.
  *
- * Portal listing pages mix all three: MagicBricks' search results carry the
- * posting agent (often a person), and NoBroker's project pages carry project
- * names alongside their developers. The user wants companies, so each name is
- * tagged and the CSV keeps companies by default.
+ * A lead is saved only when the name (or a source field) shows a real firm:
+ * builders, developers, agencies, brokerages, or property consultants
+ * registered as businesses. Individuals and bare category phrases are kept
+ * out of the lead count. Ambiguous names go to review, not into the total.
  */
 
-// Unambiguous legal-entity markers - these win over everything else.
-const LEGAL = /\b(pvt\.?|private|ltd\.?|limited|llp|l\.l\.p|inc\.?|incorporated|corp\.?|corporation|plc|opc)\b/i;
+const LEGAL = /\b(pvt\.?|private|ltd\.?|limited|llp|l\.l\.p\.?|inc\.?|incorporated|corp\.?|corporation|plc|opc)\b/i;
 
-// Markers strong enough to settle it on their own: a name carrying one of these
-// is a firm even when it also contains a project-ish word.
-const STRONG_BUSINESS = /\b(group|developers?|builders?|buildcon|buildtech|realty|reality|realtors?|properties|propmart|infra|infratech|infrastructures?|enterprises?|associates?|promoters?|constructions?|colonizers?|colonisers?|consultants?|consultancy|ventures?|housing|estates?|holdings?|udyog|nirman|nirmaan)\b/i;
+const BUSINESS = /\b(realty|realtors?|properties|estates?|developers?|builders?|buildcon|buildtech|infra|infratech|infrastructures?|associates?|consultants?|consultancy|group|housing|enterprises?|promoters?|constructions?|colonizers?|colonisers?|ventures?|holdings?|agency|agencies|brokers?|brokerage|advisors?|advisory|&\s*co\b|and\s+co\b)\b/i;
 
-// Weaker business markers - real, but a project word beside one is ambiguous,
-// so these are tested after PROJECT.
-const BUSINESS = /\b(group|enterprises?|udyog|associates?|assoc|consultants?|consultancy|advisors?|advisory|developers?|developer|builders?|buildcon|buildtech|realty|reality|realtors?|properties|property|propmart|infra|infratech|infrastructures?|ventures?|promoters?|constructions?|construction|estates?|estate|agency|agencies|services?|solutions?|brokers?|brokerage|homes|housing|projects?|sons|bros\.?|brothers|international|traders?|trading|marketing|developments?|holdings?|assets?|spaces?|shelters?|nirman|nirmaan|colonizers?|colonisers?|township|land ?mark|realestate|co\.|& co|and co)\b/i;
+const GENERIC_ONLY = /^(real\s*estate|realestate|property|properties|realty|realtor|realtors|builder|builders|developer|developers|housing|estate|estates|agency|consultant|consultants|broker|brokers|brokerage)$/i;
 
-// Words that mark a BUILDING / PROJECT rather than a firm.
-const PROJECT = /\b(park|parkland|gardens?|villas?|villaments?|heights?|height|residency|residencies|residences?|residential|enclave|greens?|grove|towers?|tower|court|courtyard|avenue|meadows?|vista|vistara|paradise|nest|habitat|county|grande|elite|regency|retreat|serenity|symphony|melodies|harmony|horizon|skyline|pinnacle|crest|ridge|oasis|orchid|lotus|lily|primrose|wisteria|jasmine|tulip|magnolia|maple|cedar|oak|aspen|blossom|bloom|galaxy|cosmos|utopia|eden|arcadia|sanctuary|boulevard|promenade|plaza|square|mall|arcade|apartments?|apartment|flats?|floors?|phase|block|wing|annexe|units?|downtown|midtown|uptown|one world|world villas|aalishan|clan|nagar|vihar|puram|kunj|dham|bhavan)\b/i;
+const HONORIFIC = /^(mr|mrs|ms|miss|dr|shri|smt|sri|md|mohd|prof)\.?\s+/i;
 
-// Honorifics / obvious personal-name shapes.
-const HONORIFIC = /^(mr|mrs|ms|miss|dr|shri|smt|sri|md|mohd|prof)\.?\s/i;
-const INDIAN_SURNAME = /\b(singh|kumar|sharma|verma|gupta|patel|shah|reddy|rao|naidu|nair|menon|iyer|iyengar|pillai|das|dey|ghosh|bose|banerjee|chatterjee|mukherjee|yadav|jain|agarwal|aggarwal|agrawal|mehta|desai|joshi|pandey|mishra|tiwari|dubey|chauhan|rathore|thakur|malhotra|kapoor|khanna|arora|bhatia|sethi|chopra|saini|rana|negi|bisht|khan|ahmed|ali|hussain|syed|sheikh|ansari|qureshi|patil|deshmukh|kulkarni|jadhav|more|shinde|pawar|gaikwad|bhosale|chavan|shetty|hegde|gowda|prasad|chandra|kaur|devi|bhai|bhau)\b/i;
+const INDIAN_SURNAME = /\b(singh|kumar|sharma|verma|gupta|patel|shah|reddy|rao|naidu|nair|menon|iyer|iyengar|pillai|das|dey|ghosh|bose|banerjee|chatterjee|mukherjee|yadav|jain|agarwal|aggarwal|agrawal|mehta|desai|joshi|pandey|mishra|tiwari|dubey|chauhan|rathore|thakur|malhotra|kapoor|khanna|arora|bhatia|sethi|chopra|saini|rana|negi|bisht|khan|ahmed|ali|hussain|syed|sheikh|ansari|qureshi|patil|deshmukh|kulkarni|jadhav|more|shinde|pawar|gaikwad|bhosale|chavan|shetty|hegde|gowda|prasad|chandra|kaur|devi|bhai|bhau|adhav)\b/i;
+
+const PROJECT = /\b(park|gardens?|villas?|heights?|residency|enclave|towers?|apartments?|phase|nagar|vihar)\b/i;
+
+const SOURCE_PERSON = /\b(individual|person|owner|agent(?!\s*firm)|independent agent|personal)\b/i;
+const SOURCE_COMPANY = /\b(agency|agencies|builder|builders|developer|developers|brokerage|company|firm|organisation|organization|consultant firm)\b/i;
+
+const GSTIN = /\b\d{2}[A-Z]{5}\d{4}[A-Z][A-Z0-9]Z[A-Z0-9]\b/i;
 
 const looksLikeWord = (w) => /^[A-Za-z][A-Za-z.'-]*$/.test(w);
 
-export function classifyEntity(name) {
-  const n = name.trim();
-  const words = n.split(/\s+/);
+export const ENTITY_TYPES = ['company', 'unknown', 'person', 'project', 'review', 'reject'];
 
-  if (LEGAL.test(n)) return 'company';
-  if (HONORIFIC.test(n)) return 'person';
-  if (STRONG_BUSINESS.test(n)) return 'company';
-  if (PROJECT.test(n)) return 'project';
-  if (BUSINESS.test(n)) return 'company';
-
-  // Nothing above matched, so the name carries no business or project marker.
-  // At one or two plain words that is overwhelmingly an individual - these come
-  // from portals that list the posting agent next to the listing.
-  if (words.every(looksLikeWord)) {
-    if (words.length <= 2) return 'person';
-    if (words.length === 3 && INDIAN_SURNAME.test(n)) return 'person';
-  }
-  return 'unknown';
+function sourceText(record = {}) {
+  return [
+    record.source_entity, record.entity_hint, record.profile_type,
+    record.user_type, record.seller_type, record.listing_type, record.category
+  ].filter(Boolean).join(' ');
 }
 
-export const ENTITY_TYPES = ['company', 'unknown', 'person', 'project'];
+function hasBusinessWebsite(record = {}) {
+  const site = String(record.website || '').toLowerCase();
+  if (!site) return false;
+  return !/facebook|instagram|justdial|indiamart|sulekha|tradeindia|linkedin|google/.test(site);
+}
+
+function hasGst(record = {}) {
+  return GSTIN.test(String(record.gst || record.gstin || record.extra || ''));
+}
+
+/**
+ * @returns {{ decision: 'company'|'person'|'reject'|'review', entity_type: string, reason: string }}
+ */
+export function classifyLead(name, record = {}) {
+  const n = String(name || '').trim();
+  if (!n) return { decision: 'reject', entity_type: 'reject', reason: 'Empty name.' };
+
+  if (GENERIC_ONLY.test(n)) {
+    return { decision: 'reject', entity_type: 'reject', reason: 'The name is only a real-estate category, not a firm.' };
+  }
+
+  const src = sourceText(record);
+  if (src && SOURCE_PERSON.test(src) && !SOURCE_COMPANY.test(src)) {
+    return { decision: 'person', entity_type: 'person', reason: 'The source marked this as an individual agent.' };
+  }
+
+  if (LEGAL.test(n)) {
+    return { decision: 'company', entity_type: 'company', reason: 'The name has a legal suffix such as Pvt Ltd, LLP or Limited.' };
+  }
+
+  if (HONORIFIC.test(n)) {
+    return { decision: 'person', entity_type: 'person', reason: 'The name starts with a personal honorific.' };
+  }
+
+  if (BUSINESS.test(n)) {
+    return { decision: 'company', entity_type: 'company', reason: 'The name has a business word such as Realty, Properties, Associates or Builders.' };
+  }
+
+  if (src && SOURCE_COMPANY.test(src) && !HONORIFIC.test(n)) {
+    return { decision: 'company', entity_type: 'company', reason: 'The source marked this as an agency, builder or developer.' };
+  }
+
+  if (hasGst(record) || hasBusinessWebsite(record)) {
+    const words = n.split(/\s+/);
+    if (!(words.length <= 3 && words.every(looksLikeWord) && INDIAN_SURNAME.test(n))) {
+      return { decision: 'company', entity_type: 'company', reason: 'A business website or GST-like signal is present.' };
+    }
+  }
+
+  const words = n.split(/\s+/);
+  if (words.length >= 1 && words.length <= 3 && words.every(looksLikeWord)) {
+    if (HONORIFIC.test(n) || INDIAN_SURNAME.test(n) || words.length >= 2) {
+      return { decision: 'person', entity_type: 'person', reason: 'The name looks like an individual, with no business or legal marker.' };
+    }
+    return { decision: 'review', entity_type: 'review', reason: 'A single plain word with no business marker needs review.' };
+  }
+
+  if (PROJECT.test(n)) {
+    return { decision: 'reject', entity_type: 'project', reason: 'The name looks like a project or building, not a firm.' };
+  }
+
+  return { decision: 'review', entity_type: 'review', reason: 'The name is ambiguous and was not counted as a lead.' };
+}
+
+/** Legacy helper used by older filters. Maps the new decision onto the old labels. */
+export function classifyEntity(name, record = {}) {
+  const result = classifyLead(name, record);
+  if (result.decision === 'company') return 'company';
+  if (result.decision === 'person') return 'person';
+  if (result.entity_type === 'project') return 'project';
+  if (result.decision === 'reject') return 'unknown';
+  return 'unknown';
+}

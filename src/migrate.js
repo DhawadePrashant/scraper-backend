@@ -11,6 +11,8 @@
  *   node src/migrate.js --force         # import again (raw names will repeat)
  *   node src/migrate.js --include company,unknown
  *   node src/migrate.js --stats         # just print what is in the database
+ *   node src/migrate.js --dry-run       # back up, then report duplicates; no writes
+ *   node src/migrate.js --apply-indexes # create partial unique indexes after review
  */
 
 import './env.js';
@@ -21,8 +23,9 @@ import { refine } from './filter.js';
 import { ENTITY_TYPES } from './classify.js';
 import {
   getDb, closeDb, dbEnabled, storageMode, startRun, finishRun,
-  appendRaw, upsertCompanies, dbStats, COLLECTIONS
+  appendRaw, upsertCompanies, dbStats, COLLECTIONS, getRegistry
 } from './db.js';
+import { backupMongo } from './backup.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.resolve(ROOT, process.env.OUT_DIR || 'output');
@@ -44,6 +47,33 @@ if (!dbEnabled()) {
 
 if (has('--stats')) {
   console.log(await dbStats());
+  await closeDb();
+  process.exit(0);
+}
+
+if (has('--dry-run') || has('--apply-indexes') || process.argv[1]?.endsWith('migrate.js') && !has('--force') && !has('--include') && process.env.MIGRATE_REPORT === '1') {
+  // handled below after the existing import flags
+}
+
+if (has('--dry-run') || (!has('--force') && !has('--stats') && process.env.npm_lifecycle_event === 'migrate')) {
+  const registry = await getRegistry();
+  const backupDir = await backupMongo(registry, OUT);
+  console.log(`Backup written to ${backupDir}`);
+  console.log('You can also run: mongodump --uri="%MONGODB_URI%" --db=%MONGODB_DB% --out=.\\mongo-backup');
+  const report = await registry.findExistingDuplicates();
+  console.log(`Leads in the registry: ${report.totalLeads}`);
+  console.log(`Duplicate groups found: ${report.duplicateGroups}`);
+  for (const g of report.groups.slice(0, 20)) {
+    console.log(`  [${g.match}] ${g.key} — ${g.count} leads`);
+    for (const p of g.preview) console.log(`    - ${p.name} | ${p.city} | ${p.phone} | ${p.source}`);
+  }
+  if (has('--apply-indexes') && !report.duplicateGroups) {
+    await registry.ensureRegistryIndexes();
+    console.log('Partial unique indexes are in place. No leads were merged or deleted.');
+  } else {
+    console.log('Dry run only. Nothing was merged or deleted.');
+    console.log('Unique indexes are partial: they cover only registry_normalized documents, so existing duplicates cannot make index creation fail.');
+  }
   await closeDb();
   process.exit(0);
 }

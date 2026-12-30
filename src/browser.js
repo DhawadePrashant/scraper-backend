@@ -20,7 +20,10 @@ export async function launchBrowser({ headful = false, proxy = null } = {}) {
       '--disable-dev-shm-usage',
       '--no-sandbox',
       '--disable-gpu',
-      '--lang=en-IN,en-US,en'
+      '--lang=en-IN,en-US,en',
+      // Justdial has been failing with ERR_HTTP2_PROTOCOL_ERROR. HTTP/1.1 is a
+      // protocol fallback, not a bot-protection bypass.
+      '--disable-http2'
     ]
   });
 }

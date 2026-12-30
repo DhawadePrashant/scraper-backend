@@ -9,15 +9,20 @@
  * fields: minDelayMs, maxDelayMs, maxPagesPerSource, maxRetries.
  */
 
+function envInt(name, fallback) {
+  const n = Number(process.env[name]);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 export const SCRAPE_DEFAULTS = {
-  pages: 2,
-  concurrency: 1,            // in-flight requests per source
-  minDelayMs: 2500,
-  maxDelayMs: 5500,
-  maxPagesPerSource: 500,    // hard cap on page loads from one source in a run
-  maxRetries: 3,
-  globalConcurrency: 4,      // in-flight pages across every source
-  delay: null                // legacy single delay; used only when min/max omitted
+  pages: envInt('SCRAPE_PAGES', 2),
+  concurrency: envInt('SCRAPE_CONCURRENCY', 1),
+  minDelayMs: envInt('SCRAPE_MIN_DELAY_MS', 2500),
+  maxDelayMs: envInt('SCRAPE_MAX_DELAY_MS', 5500),
+  maxPagesPerSource: envInt('SCRAPE_MAX_PAGES_PER_SOURCE', 500),
+  maxRetries: envInt('SCRAPE_MAX_RETRIES', 3),
+  globalConcurrency: envInt('SCRAPE_GLOBAL_CONCURRENCY', 4),
+  delay: null
 };
 
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));

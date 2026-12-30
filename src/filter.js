@@ -1,5 +1,21 @@
 /** Cleaning + relevance gating for scraped company names. */
-import { classifyEntity } from './classify.js';
+import { classifyLead } from './classify.js';
+
+const NAMED_ENTITIES = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' '
+};
+
+export function decodeHtmlEntities(value) {
+  return String(value || '')
+    .replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (all, body) => {
+      if (body[0] === '#') {
+        const hex = body[1] === 'x' || body[1] === 'X';
+        const code = parseInt(hex ? body.slice(2) : body.slice(1), hex ? 16 : 10);
+        return Number.isFinite(code) ? String.fromCharCode(code) : all;
+      }
+      return NAMED_ENTITIES[body.toLowerCase()] ?? all;
+    });
+}
 
 // Words that mark a string as a real-estate business name.
 export const RE_KEYWORDS = [
@@ -54,13 +70,14 @@ const TRAILING_NOISE = [
 
 export function cleanName(raw) {
   if (!raw) return '';
-  let s = String(raw)
+  let s = decodeHtmlEntities(String(raw))
     .replace(/[\u200B-\u200D\uFEFF]/g, '')   // zero-width chars
     .replace(/\s+/g, ' ')
     .trim();
 
   s = s.replace(/^\s*\d{1,3}\s*[.)\-]\s+/, '');      // "12. Acme Realty"
-  s = s.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '');
+  s = s.replace(/^["'“”‘’`]+|["'“”‘’`]+$/g, '');
+  s = s.replace(/^[\s,;:|]+|[\s,;:|]+$/g, '');
   for (const re of TRAILING_NOISE) s = s.replace(re, '').trim();
   s = s.replace(/\s*[-–,|]\s*$/, '').trim();
 
@@ -105,15 +122,16 @@ export function dedupeKey(name) {
  *                          on a property-dealers page is relevant even though
  *                          the name alone does not say so.
  */
-export function refine(rows, { strict = false, include = ['company', 'unknown'] } = {}) {
+export function refine(rows, { strict = false, include = ['company'] } = {}) {
   const seen = new Map();
   for (const row of rows) {
     const name = cleanName(row.name);
     if (isJunk(name)) continue;
     const re = isRealEstateName(name);
     if (strict && !re) continue;
-    const entity = classifyEntity(name);
-    if (!include.includes(entity)) continue;
+    const classified = classifyLead(name, row);
+    const entity = classified.decision === 'company' ? 'company' : classified.entity_type;
+    if (classified.decision !== 'company' && !include.includes(entity) && !include.includes(classified.decision)) continue;
     const key = dedupeKey(name);
     if (!key || key.length < 3) continue;
     const prev = seen.get(key);

@@ -10,6 +10,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ScrapeRun } from '../src/runner.js';
+import { startTestMongo, stopTestMongo } from './setup-mongo.js';
+import { closeRegistry } from '../src/db.js';
 
 function listingPage(names) {
   const items = names.map((n) => `<div class="company-name">${n}</div>`).join('\n');
@@ -28,6 +30,7 @@ describe('ScrapeRun against a local source', () => {
   let mode;
 
   before(async () => {
+    await startTestMongo();
     hits = [];
     mode = { kind: 'ok', remaining429: 0 };
     server = http.createServer((req, res) => {
@@ -67,6 +70,8 @@ describe('ScrapeRun against a local source', () => {
   });
 
   after(async () => {
+    await closeRegistry();
+    await stopTestMongo();
     await new Promise((resolve) => server.close(resolve));
   });
 
@@ -89,10 +94,12 @@ describe('ScrapeRun against a local source', () => {
   }
 
   function tmpOut() {
+    process.env.MONGODB_DB = `local_${Date.now()}_${Math.random().toString(16).slice(2)}`;
     return fs.mkdtempSync(path.join(os.tmpdir(), 'scrape-'));
   }
 
   it('collects company names in bulk across cities and pages', async () => {
+    await closeRegistry();
     hits = [];
     mode = { kind: 'ok', remaining429: 0 };
     const out = tmpOut();
@@ -107,7 +114,7 @@ describe('ScrapeRun against a local source', () => {
       maxDelayMs: 60,
       maxPagesPerSource: 50,
       maxRetries: 1,
-      include: ['company', 'unknown'],
+      include: ['company'],
       out
     });
 
@@ -129,6 +136,7 @@ describe('ScrapeRun against a local source', () => {
   });
 
   it('retries HTTP 429 with backoff and then keeps the names', async () => {
+    await closeRegistry();
     hits = [];
     mode = { kind: '429-then-ok', remaining429: 1 };
     const logs = [];
@@ -153,6 +161,7 @@ describe('ScrapeRun against a local source', () => {
   });
 
   it('pauses a source that returns a captcha page and skips the rest', async () => {
+    await closeRegistry();
     hits = [];
     mode = { kind: 'captcha', remaining429: 0 };
     const run = new ScrapeRun({
@@ -171,6 +180,6 @@ describe('ScrapeRun against a local source', () => {
     assert.equal(run.siteStatus.localdir.paused, true);
     assert.match(run.siteStatus.localdir.pauseReason, /captcha|block/i);
     assert.ok(run.stats.skipped >= 5);
-    assert.equal(run.companies().length, 0);
+    assert.equal((await run.companies()).length, 0);
   });
 });

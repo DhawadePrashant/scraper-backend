@@ -86,6 +86,21 @@ Indexes are created on first connect: `company`, `entity_type`, `sources`,
 A database that is unreachable **never kills a run** — the failure is logged
 once and the run carries on writing files.
 
+The shared registry writes into the same `companies` collection. Existing
+laptop documents stay readable and are never deleted. New saves add normalized
+phone, domain, and name+city keys. Unique indexes are **partial**: they apply
+only to documents marked `registry_normalized`, so old duplicates cannot make
+index creation fail. `npm run migrate` backs up the collections and prints a
+duplicate preview. It does not merge.
+
+```bash
+npm run migrate                 # dry-run: backup + duplicate preview
+npm run probe:live -- --keyword "real estate agents" --city Thane --max 5
+```
+
+Status API: `GET /api/status`, `GET/PUT /api/source-settings`,
+`GET /api/possible-duplicates`, `GET /api/review`, `GET /api/rejected`.
+
 ```bash
 npm run db:import      # load output/raw.jsonl into the database (skips if done)
 npm run db:import -- --force
