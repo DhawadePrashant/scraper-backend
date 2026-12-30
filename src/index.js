@@ -3,6 +3,8 @@
  * CLI front-end for the scraper. All the work happens in runner.js, which the
  * HTTP API in server.js drives too.
  */
+import './env.js';               // must come first: later modules read process.env
+import { closeDb, dbEnabled, storageMode } from './db.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SITES, SITE_IDS } from './sites.js';
@@ -138,3 +140,13 @@ console.log(`Output        : ${path.join(OUT, 'companies.csv')}`);
 console.log(`                ${path.join(OUT, 'companies.json')}`);
 console.log(`                ${path.join(OUT, 'companies.txt')}`);
 if (args.probe) console.log(`Probe dumps   : ${path.join(OUT, 'probe')}`);
+if (dbEnabled()) {
+  console.log(`Database      : ${process.env.MONGODB_DB || '(from URI)'}  run ${run.runId}`);
+  console.log(`                raw names stored ${run.dbRawWritten}${run.dbCompanyWrites ? `, companies +${run.dbCompanyWrites.upserted} new / ${run.dbCompanyWrites.modified} updated` : ''}`);
+  if (run.dbError) console.log(`                WARNING: ${run.dbError}`);
+} else {
+  console.log(`Database      : off (STORAGE=${storageMode()}${process.env.MONGODB_URI ? '' : ', no MONGODB_URI'})`);
+}
+
+// The driver keeps a socket pool open, which would hold the CLI process alive.
+await closeDb();

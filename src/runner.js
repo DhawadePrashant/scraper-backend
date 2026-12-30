@@ -18,6 +18,10 @@ import { attachNetworkHarvester, harvestInlineState, harvestJson } from './netha
 import { SITES, resolveSites } from './sites.js';
 import { citiesByName } from './cities.js';
 import { writeCSV, writeJSON, writeTXT, RawLog, readRawLog } from './store.js';
+import { randomUUID } from 'node:crypto';
+import {
+  dbEnabled, filesEnabled, startRun, finishRun, appendRaw, upsertCompanies
+} from './db.js';
 import { normalizeScrapeOptions, SCRAPE_DEFAULTS } from './settings.js';
 import {
   SourceLimiter,
@@ -86,6 +90,14 @@ export class ScrapeRun {
     this.limit = Number.isFinite(o.limit) ? o.limit : Infinity;
 
     this.rawRows = [];
+    // Database bookkeeping. A run carries its own id so raw names and company
+    // documents in Mongo can be traced back to the run that found them.
+    this.runId = options.runId || randomUUID();
+    this.useDb = dbEnabled();
+    this.dbQueue = [];
+    this.dbRawWritten = 0;
+    this.dbCompanyWrites = null;
+    this.dbError = null;
     this.byType = {};
     this.stats = { visited: 0, ok: 0, empty: 0, failed: 0, raw: 0, blocked: 0, skipped: 0, retries: 0 };
     this.siteStatus = {};
@@ -347,7 +359,12 @@ export class ScrapeRun {
         name: f.name, strategy: f.strategy, source: site.label,
         city: city.name, category, url: usedUrl
       }));
-      for (const r of rows) { this.rawRows.push(r); this.rawLog?.write(r); }
+      for (const r of rows) {
+        this.rawRows.push(r);
+        this.rawLog?.write(r);
+        if (this.useDb) this.dbQueue.push(r);
+      }
+      if (this.dbQueue.length >= 250) await this.flushRawToDb();
       this.stats.raw += rows.length;
       if (rows.length) this.stats.ok++; else this.stats.empty++;
       return { found: rows, usedUrl, status: lastStatus };
@@ -373,8 +390,42 @@ export class ScrapeRun {
     return Number.isFinite(this.limit) ? list.slice(0, this.limit) : list;
   }
 
+  /** Hand buffered raw names to Mongo. A database error never stops a run. */
+  async flushRawToDb() {
+    if (!this.useDb || !this.dbQueue.length) return;
+    const batch = this.dbQueue.splice(0, this.dbQueue.length);
+    try {
+      this.dbRawWritten += await appendRaw(this.runId, batch);
+    } catch (err) {
+      if (!this.dbError) this.log('warn', `Database write failed, continuing with files: ${err.message.split('\n')[0]}`);
+      this.dbError = err.message;
+    }
+  }
+
+  /** Upsert the de-duplicated list and close out the run document. */
+  async saveToDb(companies, state) {
+    if (!this.useDb) return;
+    await this.flushRawToDb();
+    try {
+      this.dbCompanyWrites = await upsertCompanies(this.runId, companies);
+      await finishRun(this.runId, {
+        state,
+        jobs_done: this.done,
+        raw_count: this.stats.raw,
+        company_count: companies.length,
+        raw_written: this.dbRawWritten,
+        site_status: this.siteStatus
+      });
+      this.log('info', `Database: ${this.dbRawWritten} raw names, ${this.dbCompanyWrites.upserted} new companies, ${this.dbCompanyWrites.modified} updated.`);
+    } catch (err) {
+      this.dbError = err.message;
+      this.log('warn', `Database save failed: ${err.message.split('\n')[0]}`);
+    }
+  }
+
   emitFiles() {
     const companies = this.companies();
+    if (!filesEnabled()) return companies;
     writeCSV(path.join(this.outDir, 'companies.csv'), toRows(companies), CSV_COLUMNS);
     writeJSON(path.join(this.outDir, 'companies.json'), companies);
     writeTXT(path.join(this.outDir, 'companies.txt'), companies.map((c) => c.company));
@@ -413,6 +464,24 @@ export class ScrapeRun {
       this.log('info', `Resumed ${prior.length} raw rows from a previous run.`);
     }
     this.rawLog = new RawLog(path.join(this.outDir, 'raw.jsonl'));
+
+    if (this.useDb) {
+      try {
+        await startRun({
+          id: this.runId,
+          sites: this.siteIds,
+          cities: this.cities.map((c) => c.name),
+          categories: this.wantedCats,
+          settings: pace,
+          jobsTotal: this.jobs.length
+        });
+        this.log('info', `Database: this run is stored as ${this.runId}`);
+      } catch (err) {
+        this.useDb = false;
+        this.dbError = err.message;
+        this.log('warn', `Database unavailable, writing files only: ${err.message.split('\n')[0]}`);
+      }
+    }
 
     let browser;
     try {
@@ -472,6 +541,7 @@ export class ScrapeRun {
 
       const companies = this.emitFiles();
       this.state = this.stopRequested && this.done < this.jobs.length ? 'stopped' : 'done';
+      await this.saveToDb(companies, this.state);
       this.finishedAt = Date.now();
       this.log('info', `Finished: ${companies.length} unique companies from ${this.stats.raw} raw names.`);
       this.emit({ type: 'done', progress: this.progress(), count: companies.length });
@@ -481,6 +551,8 @@ export class ScrapeRun {
       this.finishedAt = Date.now();
       await browser?.close().catch(() => {});
       await this.rawLog?.close();
+      // Keep whatever the run managed to collect before it fell over.
+      await this.saveToDb(this.companies(), 'error').catch(() => {});
       this.log('error', err.message);
       this.emit({ type: 'error', progress: this.progress(), message: err.message });
       throw err;

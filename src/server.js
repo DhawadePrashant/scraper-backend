@@ -3,6 +3,10 @@
  * http module is plenty for a local control panel, and it keeps the backend's
  * install footprint to exactly one package.
  */
+import './env.js';               // must come first: PORT below is read at import time
+import {
+  dbEnabled, storageMode, dbStats, queryCompanies, companyFacets, listRuns, closeDb
+} from './db.js';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -215,6 +219,50 @@ const routes = {
     });
   },
 
+  /* ------------------------- database-backed reads ------------------------- */
+
+  'GET /api/db/stats': async (req, res) => {
+    if (!dbEnabled()) {
+      return json(res, 200, { enabled: false, storage: storageMode(), reason: process.env.MONGODB_URI ? 'STORAGE excludes mongo' : 'MONGODB_URI is not set' });
+    }
+    try {
+      json(res, 200, { enabled: true, storage: storageMode(), ...(await dbStats()) });
+    } catch (err) {
+      json(res, 503, { enabled: true, error: err.message.split('\n')[0] });
+    }
+  },
+
+  // The whole stored corpus, not just the last run's output files.
+  'GET /api/db/companies': async (req, res, url) => {
+    if (!dbEnabled()) return json(res, 409, { error: 'Database is off. Set MONGODB_URI and STORAGE=mongo|both in backend/.env.' });
+    const q = Object.fromEntries(url.searchParams);
+    try {
+      const page = Math.max(1, Number(q.page) || 1);
+      const size = Math.min(500, Math.max(10, Number(q.size) || 50));
+      const [result, facets] = await Promise.all([
+        queryCompanies({
+          search: q.search || '', source: q.source || '', city: q.city || '',
+          entity_type: q.entity_type || '', keyword_only: q.keyword_only === 'true',
+          page, size
+        }),
+        companyFacets()
+      ]);
+      json(res, 200, { ...result, facets });
+    } catch (err) {
+      json(res, 503, { error: err.message.split('\n')[0] });
+    }
+  },
+
+  'GET /api/db/runs': async (req, res, url) => {
+    if (!dbEnabled()) return json(res, 409, { error: 'Database is off.' });
+    try {
+      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 25));
+      json(res, 200, { runs: await listRuns(limit) });
+    } catch (err) {
+      json(res, 503, { error: err.message.split('\n')[0] });
+    }
+  },
+
   'GET /api/export.csv': (req, res, url) => {
     const q = Object.fromEntries(url.searchParams);
     const rows = toRows(filterCompanies(loadCompanies(), q));
@@ -295,4 +343,13 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log(`Scraper API listening on http://localhost:${PORT}`);
   console.log(`Output directory: ${OUT}`);
+  console.log(`Storage: ${storageMode()}${dbEnabled() ? ` (database ${process.env.MONGODB_DB || 'from URI'})` : ' (files only)'}`);
 });
+
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    server.close(() => closeDb().finally(() => process.exit(0)));
+    // Don't let a hung socket keep the process alive forever.
+    setTimeout(() => process.exit(0), 5000).unref();
+  });
+}

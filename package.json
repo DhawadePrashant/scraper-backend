@@ -5,7 +5,9 @@
   "type": "module",
   "description": "Headless-browser bulk extractor for real-estate company names from Indian property portals and business directories",
   "main": "src/server.js",
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
@@ -14,9 +16,12 @@
     "rebuild": "node src/index.js --rebuild",
     "list": "node src/index.js --list",
     "test": "node --test test/*.test.js",
-    "postinstall": "playwright install chromium"
+    "postinstall": "playwright install chromium",
+    "db:import": "node src/migrate.js",
+    "db:stats": "node src/migrate.js --stats"
   },
   "dependencies": {
+    "mongodb": "^7.10.1",
     "playwright": "^1.49.0"
   }
 }

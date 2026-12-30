@@ -33,6 +33,9 @@ Environment: `PORT` (default `5174`), `OUT_DIR` (default `./output`).
 | `src/classify.js` | company vs person vs project |
 | `src/browser.js` | Chromium launch, asset blocking, scrolling, popup dismissal |
 | `src/store.js` | CSV / JSON / TXT writers, append-only raw log |
+| `src/db.js` | MongoDB persistence — connection, indexes, upserts, queries |
+| `src/migrate.js` | one-off import of `output/` into the database |
+| `src/env.js` | loads `.env`; imported first by the CLI and the server |
 | `src/cities.js` | the 30 built-in cities |
 
 ## Output
@@ -48,6 +51,51 @@ Written to `output/`:
 | `probe/` | HTML + screenshot + match report per source (`--probe` only) |
 
 `companies.txt` and `GET /api/export.txt` are the names-only bulk downloads.
+
+## Configuration
+
+Copy `.env.example` to `.env` and fill it in. Node 22 reads `.env` natively, so
+there is no `dotenv` dependency. **`.env` is gitignored — never commit it.**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `MONGODB_URI` | — | Atlas / MongoDB connection string. Omit it and the engine writes files only. |
+| `MONGODB_DB` | from the URI | database name |
+| `STORAGE` | `both` | `files`, `mongo`, or `both` |
+| `PORT` | `5174` | HTTP API port |
+| `OUT_DIR` | `output` | where the CSV/JSON/TXT go |
+| `SCRAPE_PAGES`, `SCRAPE_CONCURRENCY`, `SCRAPE_GLOBAL_CONCURRENCY`, `SCRAPE_MIN_DELAY_MS`, `SCRAPE_MAX_DELAY_MS`, `SCRAPE_MAX_RETRIES`, `SCRAPE_MAX_PAGES_PER_SOURCE` | see `src/settings.js` | per-run defaults; the UI can still override each one |
+| `HEADFUL` | unset | `1` shows the browser window |
+| `PROXY_URL` | unset | outbound proxy |
+
+## Database
+
+`STORAGE=both` (the default) writes the `output/` files **and** MongoDB, so
+nothing that worked before stops working. Three collections:
+
+| Collection | One document per | Notes |
+|---|---|---|
+| `companies` | de-duplicated company | `_id` is the dedupe key from `filter.js`, so a re-scrape **merges**: `sources` and `cities` are unioned, `times_seen` accumulates, the longest spelling wins |
+| `raw_names` | raw hit | insert-only, tagged with `run_id` — the database twin of `raw.jsonl` |
+| `runs` | run | sites, cities, settings, counts, per-source status, start and finish times |
+
+Indexes are created on first connect: `company`, `entity_type`, `sources`,
+`cities`, `times_seen`, `last_seen` on companies; `run_id`, `name` and
+`source+city` on raw names.
+
+A database that is unreachable **never kills a run** — the failure is logged
+once and the run carries on writing files.
+
+```bash
+npm run db:import      # load output/raw.jsonl into the database (skips if done)
+npm run db:import -- --force
+npm run db:stats       # document counts
+```
+
+Reads: `GET /api/db/stats`, `GET /api/db/companies`, `GET /api/db/runs`. Unlike
+`/api/companies`, which serves the last run's output files, `/api/db/companies`
+queries the whole stored corpus with `search`, `source`, `city`, `entity_type`,
+`keyword_only`, `page` and `size`.
 
 ## Polite fetching
 
@@ -118,6 +166,9 @@ node src/index.js --rebuild --include company
 | `GET /api/export.csv` | filtered CSV download (same query params) |
 | `GET /api/export.txt` | filtered names-only download |
 | `GET /api/raw-stats` | raw counts by strategy, by source, and what each entity type would yield |
+| `GET /api/db/stats` | database document counts, or why the database is off |
+| `GET /api/db/companies` | the whole stored corpus, paginated and faceted (same query params as `/api/companies`) |
+| `GET /api/db/runs` | stored run history — `limit` up to 100 |
 
 ### `POST /api/scrape` contract
 
