@@ -1,5 +1,22 @@
 /** Cleaning + relevance gating for scraped company names. */
-import { classifyEntity } from './classify.js';
+import { classifyLead } from './classify.js';
+import { cleanCompanyDisplayName } from './clean-name.js';
+
+const NAMED_ENTITIES = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' '
+};
+
+export function decodeHtmlEntities(value) {
+  return String(value || '')
+    .replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (all, body) => {
+      if (body[0] === '#') {
+        const hex = body[1] === 'x' || body[1] === 'X';
+        const code = parseInt(hex ? body.slice(2) : body.slice(1), hex ? 16 : 10);
+        return Number.isFinite(code) ? String.fromCharCode(code) : all;
+      }
+      return NAMED_ENTITIES[body.toLowerCase()] ?? all;
+    });
+}
 
 // Words that mark a string as a real-estate business name.
 export const RE_KEYWORDS = [
@@ -22,7 +39,7 @@ const JUNK_PATTERNS = [
   /^(real estate (agents?|dealers?|brokers?|consultants?|companies|developers?|builders?)( in| near)?.*)$/i,
   /^(top|best|list of|find|search)\b.{0,60}(in|near)\b/i,
   /^\d+[\d,.\s]*$/,                      // pure numbers
-  /^[^a-zA-Z]+$/,                        // no letters at all
+  /^[^\p{L}]+$/u,                        // no letters at all
   /^(\+?\d[\d\s\-()]{6,})$/,             // phone numbers
   /@/,                                   // emails
   /^https?:/i,
@@ -54,21 +71,8 @@ const TRAILING_NOISE = [
 
 export function cleanName(raw) {
   if (!raw) return '';
-  let s = String(raw)
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')   // zero-width chars
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  s = s.replace(/^\s*\d{1,3}\s*[.)\-]\s+/, '');      // "12. Acme Realty"
-  s = s.replace(/^["'“”‘’]+|["'“”‘’]+$/g, '');
-  for (const re of TRAILING_NOISE) s = s.replace(re, '').trim();
-  s = s.replace(/\s*[-–,|]\s*$/, '').trim();
-
-  // Collapse ALL CAPS of 4+ words into Title Case for readability, keep acronyms.
-  if (s.length > 6 && s === s.toUpperCase() && /[A-Z]{3,}/.test(s)) {
-    s = s.toLowerCase().replace(/\b([a-z])/g, (m, c) => c.toUpperCase());
-  }
-  return s.trim();
+  const cleaned = cleanCompanyDisplayName(raw);
+  return cleaned.rejected ? '' : cleaned.name;
 }
 
 export function isOffIndustry(name) {
@@ -77,7 +81,7 @@ export function isOffIndustry(name) {
 
 export function isJunk(name) {
   if (!name || name.length < 3 || name.length > 100) return true;
-  const letters = (name.match(/[a-zA-Z]/g) || []).length;
+  const letters = (name.match(/\p{L}/gu) || []).length;
   if (letters < 3) return true;
   if (name.split(/\s+/).length > 12) return true;              // sentence, not a name
   if (/[.!?]$/.test(name) && name.split(/\s+/).length > 6) return true;
@@ -105,15 +109,16 @@ export function dedupeKey(name) {
  *                          on a property-dealers page is relevant even though
  *                          the name alone does not say so.
  */
-export function refine(rows, { strict = false, include = ['company', 'unknown'] } = {}) {
+export function refine(rows, { strict = false, include = ['company'] } = {}) {
   const seen = new Map();
   for (const row of rows) {
     const name = cleanName(row.name);
     if (isJunk(name)) continue;
     const re = isRealEstateName(name);
     if (strict && !re) continue;
-    const entity = classifyEntity(name);
-    if (!include.includes(entity)) continue;
+    const classified = classifyLead(name, row);
+    const entity = classified.decision === 'company' ? 'company' : classified.entity_type;
+    if (classified.decision !== 'company' && !include.includes(entity) && !include.includes(classified.decision)) continue;
     const key = dedupeKey(name);
     if (!key || key.length < 3) continue;
     const prev = seen.get(key);

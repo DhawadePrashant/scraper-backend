@@ -143,14 +143,19 @@ export const SITES = {
     waitFor: 'domcontentloaded',
     scroll: true,
     selectors: [
+      'h2[id^="project-title-"] + p',
       '[class*="builder"] [class*="name"]', '[class*="developer"]',
       'a[href*="/builder"]', '[class*="projectCard"] [class*="builder"]'
     ],
     categories: {
       builders: [
-        (c, p) => `https://www.nobroker.in/new-projects-in-${c.slug}${p > 1 ? `?page=${p}` : ''}`,
-        (c, p) => `https://www.nobroker.in/builders-in-${c.slug}${p > 1 ? `?page=${p}` : ''}`,
-        (c, p) => `https://www.nobroker.in/property/sale/${c.slug}/multiple${p > 1 ? `?page=${p}` : ''}`
+        (c, p) => (p > 1
+          ? `https://www.nobroker.in/new-projects-in-${c.slug}-page-${p}`
+          : `https://www.nobroker.in/new-projects-in-${c.slug}`),
+        (c, p) => (p > 1
+          ? `https://www.nobroker.in/new-projects-in-${c.slug}-mumbai-page-${p}`
+          : `https://www.nobroker.in/new-projects-in-${c.slug}-mumbai`),
+        (c, p) => `https://www.nobroker.in/builders-in-${c.slug}${p > 1 ? `?page=${p}` : ''}`
       ]
     }
   },
@@ -162,6 +167,7 @@ export const SITES = {
     readySelector: ".resultbox, .resultbox_info, [class*=\"resultbox\"]",
     kind: 'directory',
     waitFor: 'domcontentloaded',
+    http1: true,
     scroll: true,
     scrollRounds: 25,
     selectors: [
@@ -227,17 +233,21 @@ export const SITES = {
     label: 'TradeIndia',
     readySelector: "[class*=\"card\"], [class*=\"product\"], .cmp-name",
     kind: 'directory',
-    waitFor: 'domcontentloaded',
+    waitFor: 'networkidle',
+    waitAfter: 2500,
     scroll: true,
     selectors: [
       '.cmp-name', '.company-name', '[class*="companyName"]',
-      '[class*="supplier"] h3', 'a[href*="/seller/"]', '.sup-name'
+      '[class*="supplier"] h3', 'a[href*="/seller/"]', '.sup-name',
+      'a[href*="tradeindia.com/"][href$="/"]'
     ],
     categories: {
       agents: [
-        (c, p) => `https://www.tradeindia.com/manufacturers/property-dealers.html${p > 1 ? `?page=${p}` : ''}`,
-        (c, p) => `https://www.tradeindia.com/manufacturers/real-estate-agents.html${p > 1 ? `?page=${p}` : ''}`,
-        (c, p) => `https://www.tradeindia.com/search.html?keyword=real%20estate%20agent&city=${plusCity(c.name)}${p > 1 ? `&page=${p}` : ''}`
+        (c, p) => `https://www.tradeindia.com/search.html?keyword=real%20estate%20agent&city=${plusCity(c.name)}${p > 1 ? `&page=${p}` : ''}`,
+        (c, p) => `https://www.tradeindia.com/search.html?keyword=property%20dealer&city=${plusCity(c.name)}${p > 1 ? `&page=${p}` : ''}`
+      ],
+      dealers: [
+        (c, p) => `https://www.tradeindia.com/search.html?keyword=property%20dealer&city=${plusCity(c.name)}${p > 1 ? `&page=${p}` : ''}`
       ],
       builders: [
         (c, p) => `https://www.tradeindia.com/search.html?keyword=builders%20and%20developers&city=${plusCity(c.name)}${p > 1 ? `&page=${p}` : ''}`

@@ -5,13 +5,14 @@ import { normalizeScrapeOptions, publicDefaults, SCRAPE_DEFAULTS } from '../src/
 describe('normalizeScrapeOptions', () => {
   it('applies conservative defaults when fields are omitted', () => {
     const s = normalizeScrapeOptions({});
-    assert.equal(s.concurrency, 1);
+    assert.equal(s.concurrency, 2);
     assert.equal(s.minDelayMs, 2500);
     assert.equal(s.maxDelayMs, 5500);
-    assert.equal(s.maxPagesPerSource, 500);
+    assert.equal(s.maxPagesPerSource, 20);
     assert.equal(s.maxRetries, 3);
-    assert.equal(s.pages, 2);
+    assert.equal(s.pages, 5);
     assert.equal(s.globalConcurrency, 4);
+    assert.equal(s.citiesPerRound, 4);
   });
 
   it('keeps existing pages/concurrency/delay fields working', () => {
@@ -37,7 +38,7 @@ describe('normalizeScrapeOptions', () => {
       maxPagesPerSource: 99999,
       maxRetries: -2
     });
-    assert.equal(s.concurrency, 4);
+    assert.equal(s.concurrency, 3);
     assert.equal(s.pages, 1);
     assert.equal(s.minDelayMs, 1000);
     assert.equal(s.maxDelayMs, 9000);

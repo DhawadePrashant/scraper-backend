@@ -13,7 +13,40 @@ npm install          # also installs Chromium via postinstall
 npm start            # API on http://localhost:5174
 npm run dev          # same, with --watch
 npm test             # throttle, retry, and local company-name scrape tests
+npm run probe:live -- --keyword "real estate agents" --city Thane --max 5
+npm run test:live -- --cities Thane,Pune --pages 1
+npm run resume
 ```
+
+A crash, restart, or sleep leaves the plan `running`, and the server resumes that same run id on startup. A user Stop leaves the plan `stopped`. Resume that only with `POST /api/resume` or `npm run resume`.
+
+If a plan says `done` but some cities were never attempted, continue the remaining cities:
+
+```bat
+curl -X POST http://localhost:5174/api/scrape -H "Content-Type: application/json" -d "{\"onlyUnfinished\":true}"
+```
+
+`POST /api/resume` does the same when the saved plan is `done` but cursors show unfinished cities.
+npm run db:clear -- --yes
+```
+
+`db:clear` refuses to run without `--yes`. It was not run as part of this change.
+
+## Operating signs accepted per source
+
+Active still requires city proof, a phone or a verified own website, and one operating sign. These are the signs accepted when the page actually shows them:
+
+| Source | Contact collected | Operating sign accepted |
+|---|---|---|
+| ExportersIndia | Profile address, profile phone, own website. The site helpline is ignored. | Own website live and showing the name and city, or GST status Active, or Open/Operational text. Years in business and a Verified badge are stored only. |
+| RealEstateIndia | Profile address, own website. The shared `+91-8929175327` line is not treated as the company phone. | Own website showing the name and city, or GST status Active, or Open text. RERA "Not Available" is not an operating sign. |
+| IndiaMART | Listing/profile phone, including virtual PNS numbers (`+91-79` / `+91-80`), marked as such. Address and city from the card or profile. | GST status Active shown on the page, or own website showing name and city. TrustSEAL and a GST Verified badge alone are not enough. |
+| NoBroker | Builder name and project locality. A nobroker.in project URL is not an own website. | Developer official website, if the project page shows one, and that site shows the name and city. |
+| NAREDCO | Member company name. City is not assumed from a national roll. | Own website showing the name and city, if a member page or site provides one. Membership alone is not city proof. |
+| MagicBricks, CommonFloor, Sulekha | Profile phone, address, own website when the profile page exposes them. | Open/Operational, GST Active, or own website showing name and city. |
+| 99acres, Housing, SquareYards, Justdial, TradeIndia | Same rules when a profile is reachable. Blocked pages are not bypassed. | Same as above. No sample data. |
+
+Probe runs do not write leads or review rows.
 
 Environment: `PORT` (default `5174`), `OUT_DIR` (default `./output`).
 
@@ -33,6 +66,9 @@ Environment: `PORT` (default `5174`), `OUT_DIR` (default `./output`).
 | `src/classify.js` | company vs person vs project |
 | `src/browser.js` | Chromium launch, asset blocking, scrolling, popup dismissal |
 | `src/store.js` | CSV / JSON / TXT writers, append-only raw log |
+| `src/db.js` | MongoDB persistence — connection, indexes, upserts, queries |
+| `src/migrate.js` | one-off import of `output/` into the database |
+| `src/env.js` | loads `.env`; imported first by the CLI and the server |
 | `src/cities.js` | the 30 built-in cities |
 
 ## Output
@@ -48,6 +84,66 @@ Written to `output/`:
 | `probe/` | HTML + screenshot + match report per source (`--probe` only) |
 
 `companies.txt` and `GET /api/export.txt` are the names-only bulk downloads.
+
+## Configuration
+
+Copy `.env.example` to `.env` and fill it in. Node 22 reads `.env` natively, so
+there is no `dotenv` dependency. **`.env` is gitignored — never commit it.**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `MONGODB_URI` | — | Atlas / MongoDB connection string. Omit it and the engine writes files only. |
+| `MONGODB_DB` | from the URI | database name |
+| `STORAGE` | `both` | `files`, `mongo`, or `both` |
+| `PORT` | `5174` | HTTP API port |
+| `OUT_DIR` | `output` | where the CSV/JSON/TXT go |
+| `SCRAPE_PAGES`, `SCRAPE_CONCURRENCY`, `SCRAPE_GLOBAL_CONCURRENCY`, `SCRAPE_MIN_DELAY_MS`, `SCRAPE_MAX_DELAY_MS`, `SCRAPE_MAX_RETRIES`, `SCRAPE_MAX_PAGES_PER_SOURCE` | see `src/settings.js` | per-run defaults; the UI can still override each one |
+| `HEADFUL` | unset | `1` shows the browser window |
+| `PROXY_URL` | unset | outbound proxy |
+
+## Database
+
+`STORAGE=both` (the default) writes the `output/` files **and** MongoDB, so
+nothing that worked before stops working. Three collections:
+
+| Collection | One document per | Notes |
+|---|---|---|
+| `companies` | de-duplicated company | `_id` is the dedupe key from `filter.js`, so a re-scrape **merges**: `sources` and `cities` are unioned, `times_seen` accumulates, the longest spelling wins |
+| `raw_names` | raw hit | insert-only, tagged with `run_id` — the database twin of `raw.jsonl` |
+| `runs` | run | sites, cities, settings, counts, per-source status, start and finish times |
+
+Indexes are created on first connect: `company`, `entity_type`, `sources`,
+`cities`, `times_seen`, `last_seen` on companies; `run_id`, `name` and
+`source+city` on raw names.
+
+A database that is unreachable **never kills a run** — the failure is logged
+once and the run carries on writing files.
+
+The shared registry writes into the same `companies` collection. Existing
+laptop documents stay readable and are never deleted. New saves add normalized
+phone, domain, and name+city keys. Unique indexes are **partial**: they apply
+only to documents marked `registry_normalized`, so old duplicates cannot make
+index creation fail. `npm run migrate` backs up the collections and prints a
+duplicate preview. It does not merge.
+
+```bash
+npm run migrate                 # dry-run: backup + duplicate preview
+npm run probe:live -- --keyword "real estate agents" --city Thane --max 5
+```
+
+Status API: `GET /api/status`, `GET/PUT /api/source-settings`,
+`GET /api/possible-duplicates`, `GET /api/review`, `GET /api/rejected`.
+
+```bash
+npm run db:import      # load output/raw.jsonl into the database (skips if done)
+npm run db:import -- --force
+npm run db:stats       # document counts
+```
+
+Reads: `GET /api/db/stats`, `GET /api/db/companies`, `GET /api/db/runs`. Unlike
+`/api/companies`, which serves the last run's output files, `/api/db/companies`
+queries the whole stored corpus with `search`, `source`, `city`, `entity_type`,
+`keyword_only`, `page` and `size`.
 
 ## Polite fetching
 
@@ -118,6 +214,9 @@ node src/index.js --rebuild --include company
 | `GET /api/export.csv` | filtered CSV download (same query params) |
 | `GET /api/export.txt` | filtered names-only download |
 | `GET /api/raw-stats` | raw counts by strategy, by source, and what each entity type would yield |
+| `GET /api/db/stats` | database document counts, or why the database is off |
+| `GET /api/db/companies` | the whole stored corpus, paginated and faceted (same query params as `/api/companies`) |
+| `GET /api/db/runs` | stored run history — `limit` up to 100 |
 
 ### `POST /api/scrape` contract
 
