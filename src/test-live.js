@@ -7,6 +7,12 @@
 import './env.js';
 import { ScrapeRun } from './runner.js';
 import { closeDb } from './db.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { SITES } from './sites.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function arg(name, fallback) {
   const i = process.argv.indexOf(name);
@@ -14,11 +20,22 @@ function arg(name, fallback) {
   return fallback;
 }
 
+function workingSites() {
+  const file = path.join(ROOT, process.env.OUT_DIR || 'output', 'probe-live', 'working.json');
+  const rows = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const labels = new Set(rows.filter((r) => r.status === 'Working').map((r) => r.source));
+  const ids = Object.keys(SITES).filter((id) => labels.has(SITES[id].label));
+  if (!ids.length) throw new Error('No Working sources in ' + file + '. Run npm run probe:live first.');
+  console.log(`Working sources from probe: ${ids.join(', ')}`);
+  return ids.join(',');
+}
+
 const cities = String(arg('--cities', 'Thane')).split(',').map((s) => s.trim()).filter(Boolean);
 const pages = Math.max(1, Number(arg('--pages', '1')) || 1);
 
 const run = new ScrapeRun({
-  sites: 'all',
+  // Only sources marked Working in the last live probe (output/probe-live/working.json).
+  sites: workingSites(),
   cities,
   pages,
   include: ['company'],
