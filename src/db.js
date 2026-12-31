@@ -132,7 +132,8 @@ export async function appendRaw(runId, rows) {
     run_id: runId,
     name: r.name,
     source: r.source || '',
-    city: r.city || '',
+    city: r.searched_city || r.city || '',
+    searched_city: r.searched_city || r.city || '',
     category: r.category || '',
     strategy: r.strategy || '',
     page: r.page ?? null,
@@ -462,9 +463,28 @@ export class Registry {
   }
 
   async saveCursor(sourceId, searchKey, cursor) {
-    await this.db.collection('source_cursors').updateOne(
+    const next = {
+      category: cursor.category || '',
+      city: cursor.city || '',
+      page: cursor.page || 1,
+      job_index: cursor.jobIndex || 0,
+      round: cursor.round || null,
+      updated_at: new Date().toISOString()
+    };
+    const col = this.db.collection('source_cursors');
+    const prev = await col.findOne({ source_id: sourceId, search_key: searchKey });
+    if (prev && cursorIsAhead(prev, next)) return;
+    await col.updateOne(
       { source_id: sourceId, search_key: searchKey },
-      { $set: { category: cursor.category || '', city: cursor.city || '', page: cursor.page || 1, job_index: cursor.jobIndex || 0, round: cursor.round || null, updated_at: new Date().toISOString() } },
+      { $set: next },
+      { upsert: true }
+    );
+  }
+
+  async recordJobAttempt(runId, job) {
+    await this.db.collection('job_attempts').updateOne(
+      { run_id: runId, source_id: job.siteId, city: job.city, category: job.category, page: job.page },
+      { $set: { skipped: !!job.skipped, at: new Date().toISOString() } },
       { upsert: true }
     );
   }
@@ -491,6 +511,8 @@ export class Registry {
         duplicates_skipped: patch.duplicatesSkipped ?? cur.duplicates_skipped ?? 0,
         current_city: patch.currentCity ?? cur.current_city ?? '',
         page: patch.page ?? cur.page ?? 0,
+        pages_used_round: patch.pagesUsedRound ?? cur.pages_used_round ?? 0,
+        pages_round: patch.pagesRound ?? cur.pages_round ?? null,
         cities_done: patch.citiesDone ?? cur.cities_done ?? 0,
         cities_total: patch.citiesTotal ?? cur.cities_total ?? 0,
         limit_used: patch.limitUsed ?? cur.limit_used ?? 0,
@@ -510,8 +532,13 @@ export class Registry {
       const runtime = await this.db.collection('source_runtime').findOne({ source_id: id }) || {};
       const label = labels[id] || id;
       const cursor = await this.db.collection('source_cursors').find({ source_id: id }).sort({ updated_at: -1 }).limit(1).next();
-      const currentCity = runtime.current_city || cursor?.city || '';
-      const page = runtime.page || cursor?.page || 0;
+      const runtimeCity = runtime.current_city || '';
+      const cursorCity = cursor?.city || '';
+      const runtimeIdx = planCities.findIndex((c) => String(c).toLowerCase() === String(runtimeCity).toLowerCase());
+      const cursorIdx = planCities.findIndex((c) => String(c).toLowerCase() === String(cursorCity).toLowerCase());
+      const cursorAhead = cursorIdx > runtimeIdx || (cursorIdx === runtimeIdx && Number(cursor?.page || 0) > Number(runtime.page || 0));
+      const currentCity = cursorAhead ? cursorCity : (runtimeCity || cursorCity);
+      const page = cursorAhead ? (cursor?.page || 0) : (runtime.page || cursor?.page || 0);
       const cityIndex = currentCity ? planCities.findIndex((c) => String(c).toLowerCase() === String(currentCity).toLowerCase()) : -1;
       const citiesDone = runtime.cities_done || (cityIndex >= 0 ? cityIndex : 0);
       const citiesTotal = runtime.cities_total || planCities.length || 0;
@@ -858,6 +885,13 @@ export class Registry {
   _settingsRow(row) {
     return { sourceId: row.source_id, enabled: !!row.enabled, dailyLimit: row.daily_limit, perRunLimit: row.per_run_limit, delayMs: row.delay_ms };
   }
+}
+
+function cursorIsAhead(prev, next) {
+  const prevRound = Number(prev.round || 0);
+  const nextRound = Number(next.round || 0);
+  if (prevRound !== nextRound) return prevRound > nextRound;
+  return Number(prev.job_index || 0) > Number(next.job_index || 0);
 }
 
 function clampInt(value, fallback, lo, hi) {

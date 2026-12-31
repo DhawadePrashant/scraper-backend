@@ -128,6 +128,10 @@ export class ScrapeRun {
     this.siteStatus = {};
     this.pausedSites = new Map();     // siteId -> reason
     this.pagesBySite = {};            // siteId -> page loads attempted
+    if (options.resume && this.resumePlan?.pagesUsedBySite) {
+      this.pagesBySite = { ...this.resumePlan.pagesUsedBySite };
+    }
+    this.markChains = {};
     this.disabledReasons = {};
     if (options.workingOnly) {
       const probeFile = path.join(this.outDir, 'probe-live', 'working.json');
@@ -234,6 +238,8 @@ export class ScrapeRun {
       pages: this.opts.pages,
       categories: this.wantedCats,
       sourceProgress: this.sourceProgress,
+      pagesUsedBySite: this.pagesBySite,
+      pagesRound: this.round,
       updatedAt: new Date().toISOString()
     }, null, 2));
   }
@@ -245,7 +251,7 @@ export class ScrapeRun {
       const site = this.siteMap[id];
       for (const [cat, builders] of Object.entries(site.categories)) {
         if (this.wantedCats && !this.wantedCats.includes(cat)) continue;
-        const cities = site.national ? this.cities.slice(0, 1) : this.cities;
+        const cities = site.national ? [{ name: '', slug: 'national' }] : this.cities;
         const pages = site.national ? 1 : (this.opts.probe ? 1 : this.opts.pages);
         for (const city of cities) {
           for (let p = 1; p <= pages; p++) {
@@ -329,6 +335,13 @@ export class ScrapeRun {
   }
 
   async markSource(siteId, status, message) {
+    const run = () => this.writeSourceStatus(siteId, status, message);
+    const next = (this.markChains[siteId] || Promise.resolve()).then(run, run);
+    this.markChains[siteId] = next.catch(() => {});
+    return next;
+  }
+
+  async writeSourceStatus(siteId, status, message) {
     this.sourceReasons[siteId] = { status, message };
     if (!this.registry) return;
     const settings = await this.registry.getSettings(siteId);
@@ -354,6 +367,8 @@ export class ScrapeRun {
       page: progress.page || 0,
       citiesDone: progress.citiesDone || 0,
       citiesTotal: this.cities.length,
+      pagesUsedRound: this.pagesBySite[siteId] || 0,
+      pagesRound: this.round,
       limitUsed: await this.registry.usageToday(siteId),
       limitTotal: settings.dailyLimit,
       nextResetAt: nextResetIst()
@@ -363,12 +378,24 @@ export class ScrapeRun {
   noteProgress(siteId, job) {
     const city = job?.city?.name || '';
     const idx = this.cities.findIndex((c) => c.name === city);
+    const prev = this.sourceProgress[siteId];
+    const prevIdx = prev ? this.cities.findIndex((c) => c.name === prev.city) : -1;
+    if (prev && (idx < prevIdx || (idx === prevIdx && (job?.page || 0) < (prev.page || 0)))) return;
     this.sourceProgress[siteId] = {
       city,
       page: job?.page || 0,
       citiesDone: idx >= 0 ? idx : 0,
       citiesTotal: this.cities.length
     };
+  }
+
+  async saveCursorForward(siteId, cursor) {
+    if (!this.registry) return;
+    const prev = await this.registry.getCursor(siteId, this.searchKey);
+    if (prev && ((prev.round || 0) > (cursor.round || 0) || ((prev.round || 0) === (cursor.round || 0) && (prev.job_index || 0) > (cursor.jobIndex || 0)))) {
+      return;
+    }
+    await this.registry.saveCursor(siteId, this.searchKey, cursor);
   }
 
   /* ---------------------------- scraping ---------------------------- */
@@ -508,7 +535,7 @@ export class ScrapeRun {
 
       const rows = found.map((f) => ({
         name: f.name, strategy: f.strategy, source: site.label,
-        city: f.city || '', searched_city: city.name, category, url: usedUrl,
+        city: f.city || '', searched_city: city.name, category, page: pageNo, url: usedUrl,
         phone: f.phone || '', email: f.email || '', website: f.website || '',
         address: f.address || '', locality: f.locality || f.city || '',
         source_url: f.source_url || usedUrl, profile_url: f.profile_url || '',
@@ -642,6 +669,16 @@ export class ScrapeRun {
       }
       const re = isRealEstateName(name);
       if (this.opts.strict && !re) continue;
+      if (site.national) {
+        const nationalPlace = canonicalCity(`${row.address || ''} ${row.locality || ''} ${row.city || ''} ${row.profile_url || ''}`, '');
+        if (nationalPlace.unknown || !nationalPlace.city) {
+          const rec = { name, raw_name: cleaned.raw_name, city: '', source: site.label, reason: 'no city on source', decision: 'reject' };
+          this.rejected++;
+          if (this.registry) await this.dbCall(() => this.registry.saveRejected(rec), { kind: 'reject', record: rec });
+          continue;
+        }
+        row.city = nationalPlace.city;
+      }
       const classified = classifyLead(name, row);
       if (classified.decision !== 'company') {
         if (classified.decision === 'review') {
@@ -838,6 +875,15 @@ export class ScrapeRun {
     this.byType = current.reduce((a, c) => { a[c.entity_type] = (a[c.entity_type] || 0) + 1; return a; }, {});
     this.done++;
     this.noteSite(job.siteId, { blocked: res.blocked, error: res.error, skipped: res.skipped, count: res.found.length });
+    if (this.registry && !job.site?.national) {
+      await this.dbCall(() => this.registry.recordJobAttempt(this.runId, {
+        siteId: job.siteId,
+        city: job.city.name,
+        category: job.category,
+        page: job.page,
+        skipped: !!res.skipped
+      }));
+    }
 
     const label = `${job.siteId}/${job.category}/${job.city.name}/p${job.page}`;
     this.log(res.error ? 'error' : (res.blocked || res.skipped) ? 'warn' : 'info', `${label} — ${outcome}`);
@@ -903,7 +949,7 @@ export class ScrapeRun {
       this.round = startRound;
       if (startRound > 1) {
         const earlier = new Set(allRounds.slice(0, startRound - 1).flat());
-        this.done += this.jobs.filter((job) => earlier.has(job.city.name)).length;
+        this.done += this.jobs.filter((job) => earlier.has(job.city.name) || job.site.national).length;
       }
 
       const runSite = async (siteId, jobs, roundNumber) => {
@@ -945,7 +991,7 @@ export class ScrapeRun {
             const skip = await this.skipReason(siteId);
             if (skip) {
               this.stats.skipped++;
-            if (this.registry) await this.registry.saveCursor(siteId, this.searchKey, {
+            await this.saveCursorForward(siteId, {
               category: job.category, city: job.city.name, page: job.page, jobIndex: i, round: this.round
             });
               const roundLimit = /maxPagesPerSource/i.test(skip);
@@ -962,6 +1008,10 @@ export class ScrapeRun {
             const cityKey = `${siteId}|${job.city.name}|${job.category}`;
             if (this.exhaustedCities?.has(cityKey) && job.page > 1) {
               this.stats.skipped++;
+              await this.saveCursorForward(siteId, {
+                category: job.category, city: job.city.name, page: job.page, jobIndex: i + 1, round: this.round
+              });
+              this.savePlan('running');
               await this.recordJob(job, { found: [], skipped: true }, 'skipped (city had fewer pages)');
               continue;
             }
@@ -973,9 +1023,10 @@ export class ScrapeRun {
             }
 
             this.noteProgress(siteId, job);
-            if (this.registry) await this.registry.saveCursor(siteId, this.searchKey, {
+            await this.saveCursorForward(siteId, {
               category: job.category, city: job.city.name, page: job.page, jobIndex: i + 1, round: this.round
             });
+            this.savePlan('running');
             await this.markSource(siteId, this.sourceReasons[siteId]?.status || 'Running', this.sourceReasons[siteId]?.message || 'Collecting companies.');
 
             if (res.rateLimited) {
@@ -1020,7 +1071,8 @@ export class ScrapeRun {
 
       for (let r = startRound; r <= this.totalRounds && !this.stopRequested; r++) {
         this.round = r;
-        this.pagesBySite = {};
+        const resumeSameRound = this.opts.resume && r === startRound && this.resumePlan?.pagesRound === r;
+        this.pagesBySite = resumeSameRound ? { ...(this.resumePlan.pagesUsedBySite || {}) } : {};
         for (const id of this.siteIds) {
           const reason = this.pausedSites.get(id) || '';
           if (/maxPagesPerSource/i.test(reason)) {
@@ -1034,7 +1086,7 @@ export class ScrapeRun {
         const roundNames = new Set(allRounds[r - 1] || this.cities.map((c) => c.name));
         const jobsBySite = new Map(this.siteIds.map((id) => [id, []]));
         for (const job of this.jobs) {
-          if (roundNames.has(job.city.name) || job.site.national) jobsBySite.get(job.siteId)?.push(job);
+          if (job.site.national ? r === 1 : roundNames.has(job.city.name)) jobsBySite.get(job.siteId)?.push(job);
         }
         this.log('info', `Round ${r} of ${this.totalRounds}: ${[...roundNames].join(', ')}`);
         this.savePlan('running');

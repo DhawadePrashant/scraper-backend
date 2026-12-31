@@ -19,6 +19,7 @@ import { readRawLog } from './store.js';
 import { refine } from './filter.js';
 import { normalizeScrapeOptions, publicDefaults } from './settings.js';
 import { getRegistry } from './db.js';
+import { unfinishedFromEvidence } from './unfinished.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.resolve(ROOT, process.env.OUT_DIR || 'output');
@@ -78,18 +79,27 @@ async function unfinishedCities() {
   const cities = plan.cities || [];
   const pages = plan.pages || 1;
   const db = await registry();
-  const left = new Set();
-  for (const siteId of plan.sites || []) {
-    const cursor = await db.db.collection('source_cursors').find({ source_id: siteId }).sort({ updated_at: -1 }).limit(1).next();
-    if (!cursor?.city) {
-      cities.forEach((c) => left.add(c));
-      continue;
-    }
-    const idx = cities.findIndex((c) => c.toLowerCase() === String(cursor.city).toLowerCase());
-    const start = idx < 0 ? 0 : ((cursor.page || 1) >= pages ? idx + 1 : idx);
-    cities.slice(start).forEach((c) => left.add(c));
-  }
-  return cities.filter((c) => left.has(c));
+  const sites = (plan.sites || []).map((id) => ({
+    id,
+    label: SITES[id]?.label || id,
+    national: !!SITES[id]?.national,
+    categories: plan.categories?.length ? plan.categories.filter((c) => SITES[id]?.categories?.[c]) : Object.keys(SITES[id]?.categories || {})
+  }));
+  const cursors = await db.db.collection('source_cursors').find({ source_id: { $in: plan.sites || [] } }).toArray();
+  const raw = await db.db.collection('raw_names').find({}).project({ source: 1, city: 1, searched_city: 1, category: 1, page: 1 }).toArray();
+  const attempts = plan.runId
+    ? await db.db.collection('job_attempts').find({ run_id: plan.runId }).toArray()
+    : [];
+  const rawLog = readRawLog(path.join(OUT, 'raw.jsonl'));
+  return unfinishedFromEvidence({
+    cities,
+    pages,
+    sites,
+    rounds: plan.rounds || null,
+    cursors,
+    raw: [...raw, ...rawLog],
+    attempts
+  });
 }
 
 /* -------------------------------- helpers -------------------------------- */
