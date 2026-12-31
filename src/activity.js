@@ -51,6 +51,9 @@ export function assessActivity(record, city, { websiteCheck = null } = {}) {
   else if (!inCity) missing.push('no address or service listing in the selected city');
   if (!contactOk) missing.push('no valid phone and no confirmed own website');
   if (!operates) missing.push('no sign that the firm operates now');
+  if (record.website && websiteCheck && !websiteOk) {
+    missing.push(websiteFailureReason(websiteCheck));
+  }
   if (String(record.company_status || record.status || '').toLowerCase() === 'active' && !inCity) {
     missing.push('official Active status alone does not prove city presence');
   }
@@ -60,6 +63,26 @@ export function assessActivity(record, city, { websiteCheck = null } = {}) {
     proof_url,
     checked_at
   };
+}
+
+export function websiteFailureReason(check) {
+  const raw = String(check?.reason || '');
+  if (!check) return 'website check did not run';
+  if (/fetch failed|abort|timeout|ENOTFOUND|ECONN|SSL|certificate|unreachable/i.test(raw)) return 'website unreachable';
+  if (check.ok && !check.sameBusiness && !check.sameCity) return 'name and city not found on site';
+  if (check.ok && !check.sameBusiness) return 'name not found on site';
+  if (check.ok && !check.sameCity) return 'city not found on site';
+  if (/returned/.test(raw)) return raw;
+  return raw || 'website check failed';
+}
+
+export function isStoredWebsite(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return false;
+  if (/\.(png|jpe?g|gif|webp|svg|ico|css|js)(\?|$)/i.test(raw)) return false;
+  if (/\/(logo|logos|images?|assets|static|media)\//i.test(raw)) return false;
+  if (/magicbricks|commonfloor|nobroker|99acres|housing\.com|squareyards|sulekha|indiamart|justdial|exportersindia|realestateindia|naredco|staticmb|mbcdn/i.test(raw)) return false;
+  return !!mainDomain(raw);
 }
 
 export async function checkWebsite(website, { name, city, timeoutMs = 8000, fetchImpl = fetch } = {}) {
@@ -76,12 +99,7 @@ export async function checkWebsite(website, { name, city, timeoutMs = 8000, fetc
     if (!res || res.status >= 400) {
       return { ok: false, sameBusiness: false, sameCity: false, url, reason: `Website returned ${res?.status || 'no response'}.` };
     }
-    let body = '';
-    if (res.headers?.get?.('content-type')?.includes('text') || !res.headers) {
-      body = await res.text().catch(() => '');
-    } else if (typeof res.text === 'function') {
-      body = await res.text().catch(() => '');
-    }
+    const body = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
     const hay = body.toLowerCase();
     const token = String(name || '').toLowerCase().split(/\s+/).filter((w) => w.length > 2)[0] || '';
     const sameBusiness = token ? hay.includes(token) : false;

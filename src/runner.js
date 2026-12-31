@@ -14,7 +14,7 @@ import { launchBrowser, newContext, autoScroll, dismissPopups, sleep } from './b
 import { extractNames, extractCompanies, readResultCount } from './extract.js';
 import { refine, cleanName, isJunk, isRealEstateName } from './filter.js';
 import { cleanCompanyDisplayName } from './clean-name.js';
-import { assessActivity, checkWebsite } from './activity.js';
+import { assessActivity, checkWebsite, isStoredWebsite } from './activity.js';
 import { DurableQueue, isDatabaseError, withDbRetry } from './db-queue.js';
 import { planRounds } from './rounds.js';
 import { canonicalCity } from './locality.js';
@@ -587,6 +587,12 @@ export class ScrapeRun {
     for (const row of rows) {
       const cleaned = cleanCompanyDisplayName(row.name);
       const name = cleaned.rejected ? '' : cleaned.name;
+      if (/\/login|\/agent\/login|sign-?up/i.test(`${row.proof_url || ''} ${row.source_url || ''} ${row.profile_url || ''}`)) {
+        const rec = { name: name || row.name, raw_name: cleaned.raw_name, city: row.city, source: site.label, reason: 'The proof link is a login or sign-up page.', decision: 'reject' };
+        this.rejected++;
+        if (this.registry) await this.dbCall(() => this.registry.saveRejected(rec), { kind: 'reject', record: rec });
+        continue;
+      }
       if (!name || isJunk(name)) {
         const rec = {
           name: name || row.name, raw_name: cleaned.raw_name, city: row.city, source: site.label,
@@ -630,8 +636,15 @@ export class ScrapeRun {
       }
       row.locality = place.locality || row.locality || '';
       row.city = place.city || '';
-      row.city_unknown = place.unknown;
+      row.city_unknown = place.unknown || !row.city;
       row.in_selected_city = place.inSelectedCity;
+      if (row.website && !isStoredWebsite(row.website)) row.website = '';
+      if (row.city_unknown) {
+        const rec = { name, raw_name: cleaned.raw_name, city: '', source: site.label, reason: 'no city on source', decision: 'reject' };
+        this.rejected++;
+        if (this.registry) await this.dbCall(() => this.registry.saveRejected(rec), { kind: 'reject', record: rec });
+        continue;
+      }
       if (normalizePhone(row.phone) && DIRECTORY_PHONES.has(normalizePhone(row.phone))) {
         row.phone = '';
         row.phone_is_directory = true;
@@ -639,7 +652,7 @@ export class ScrapeRun {
 
       let websiteCheck = null;
       if (row.website && this.opts.checkWebsites !== false && !this.opts.probe) {
-        websiteCheck = await checkWebsite(row.website, { name, city: row.city });
+        websiteCheck = await checkWebsite(row.website, { name, city: row.city || row.searched_city });
       } else if (row.website && this.opts.websiteChecker) {
         websiteCheck = await this.opts.websiteChecker(row.website, { name, city: row.city });
       }

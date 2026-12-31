@@ -47,7 +47,7 @@ export function cleanCompanyDisplayName(raw) {
   if (/^(sulekha(\.com)?|sulekhacom|indiamart|magicbricks|nobroker|justdial|exportersindia|realestateindia|commonfloor|99acres|housing|squareyards|tradeindia|naredco)$/i.test(s.replace(/\s+/g, ''))) {
     return { name: s, raw_name, rejected: true, reason: 'The text is site branding, not a company name.' };
   }
-  if (PAGE_TEXT.test(s) || TOP_LIST.test(s) || /^top \d+ companies in /i.test(s)) {
+  if (PAGE_TEXT.test(s) || TOP_LIST.test(s) || /^top \d+ companies in /i.test(s) || /^sign up as\b/i.test(s) || /\blogin\b/i.test(s)) {
     return { name: s, raw_name, rejected: true, reason: 'The text is page furniture, not a company name.' };
   }
   return { name: s, raw_name, rejected: false, reason: '' };

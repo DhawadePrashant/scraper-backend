@@ -73,7 +73,8 @@ export function classifyLead(name, record = {}) {
     return { decision: 'company', entity_type: 'company', reason: 'The name has a business word such as Realty, Properties, Associates or Builders.' };
   }
 
-  if (src && SOURCE_COMPANY.test(src) && !HONORIFIC.test(n)) {
+  const wordsNow = n.split(/\s+/);
+  if (src && SOURCE_COMPANY.test(src) && !HONORIFIC.test(n) && wordsNow.length >= 2) {
     return { decision: 'company', entity_type: 'company', reason: 'The source marked this as an agency, builder or developer.' };
   }
 
@@ -89,7 +90,7 @@ export function classifyLead(name, record = {}) {
     if (HONORIFIC.test(n) || INDIAN_SURNAME.test(n) || words.length >= 2) {
       return { decision: 'person', entity_type: 'person', reason: 'The name looks like an individual, with no business or legal marker.' };
     }
-    return { decision: 'person', entity_type: 'person', reason: 'A single personal name with no business marker.' };
+    return { decision: 'reject', entity_type: 'reject', reason: 'A single token with no business or legal marker is not saved as a firm.' };
   }
 
   if (PROJECT.test(n)) {

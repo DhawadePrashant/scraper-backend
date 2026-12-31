@@ -558,9 +558,11 @@ export class Registry {
     const key = this.reviewKey(row);
     if (!key.cleaned_name) return;
     const col = this.db.collection('review_names');
-    const existing = await col.findOne(key);
+    const phone = normalizePhone(row.phone);
+    const existing = (phone && await col.findOne({ status: 'open', $or: [{ phone }, { phone_norm: phone }] }))
+      || await col.findOne(key);
     if (!existing) {
-      await col.updateOne(key, { $setOnInsert: { ...row, ...key, status: 'open', created_at: new Date().toISOString() } }, { upsert: true });
+      await col.updateOne(key, { $setOnInsert: { ...row, ...key, phone_norm: phone || null, status: 'open', created_at: new Date().toISOString() } }, { upsert: true });
       return;
     }
     const fill = {};

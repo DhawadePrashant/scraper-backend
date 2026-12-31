@@ -7,7 +7,7 @@ import { parseProfileHtml } from '../src/profile.js';
 import { canonicalCity } from '../src/locality.js';
 import { cleanCompanyDisplayName } from '../src/clean-name.js';
 import { classifyLead } from '../src/classify.js';
-import { assessActivity } from '../src/activity.js';
+import { assessActivity, isStoredWebsite, websiteFailureReason } from '../src/activity.js';
 import { startTestMongo, stopTestMongo } from './setup-mongo.js';
 import { getRegistry, closeRegistry } from '../src/db.js';
 
@@ -64,6 +64,15 @@ describe('canonical city', () => {
     assert.equal(r.inSelectedCity, false);
   });
 
+  it('does not treat Kalyani Nagar as Kalyan, and maps Vijay Nagar Pune to Pune', () => {
+    const kalyani = canonicalCity('kalyani-nagar-pune', 'Pune');
+    assert.equal(kalyani.city, 'Pune');
+    assert.notEqual(kalyani.locality, 'Kalyan');
+    const vijay = canonicalCity('Vijay Nagar Pune', 'Pune');
+    assert.equal(vijay.city, 'Pune');
+    assert.equal(vijay.inSelectedCity, true);
+  });
+
   it('does not treat unknown as a city', () => {
     const r = canonicalCity('unknown', 'Thane');
     assert.equal(r.unknown, true);
@@ -74,8 +83,11 @@ describe('canonical city', () => {
 
 describe('name quality', () => {
   it('rejects single personal names and site branding', () => {
-    assert.equal(classifyLead(cleanCompanyDisplayName('Kunal').name).decision, 'person');
-    assert.equal(classifyLead(cleanCompanyDisplayName('Ajay').name).decision, 'person');
+    assert.equal(classifyLead(cleanCompanyDisplayName('Kunal').name).decision, 'reject');
+    assert.equal(classifyLead(cleanCompanyDisplayName('Ajay').name).decision, 'reject');
+    assert.equal(classifyLead('ROF', { category: 'builders' }).decision, 'reject');
+    assert.equal(classifyLead('Rustomjee', { category: 'builders' }).decision, 'reject');
+    assert.equal(cleanCompanyDisplayName('Sign up as builder agent').rejected, true);
     assert.equal(cleanCompanyDisplayName('Sulekhacom').rejected, true);
   });
 
@@ -102,5 +114,37 @@ describe('review dedupe', () => {
     const rows = (await db.listReview(50)).filter((r) => r.name === 'Next Foot Step LLP');
     assert.equal(rows.length, 1);
     assert.equal(rows[0].phone, '9876500101');
+  });
+
+  it('treats the same IndiaMART phone in two cities as one review company', async () => {
+    const db = await getRegistry();
+    await db.saveReview({ name: 'R Constellation Private Limited', city: 'Thane', phone: '+918043868403', source: 'IndiaMART' });
+    await db.saveReview({ name: 'R Constellation Private Limited', city: 'Pune', phone: '+918043868403', website: 'https://example.com', source: 'IndiaMART' });
+    const rows = (await db.listReview(50)).filter((r) => r.phone === '+918043868403' || r.phone_norm === '+918043868403');
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].website, 'https://example.com');
+  });
+});
+
+describe('website proof reasons', () => {
+  it('rejects image and source-site URLs as websites', () => {
+    assert.equal(isStoredWebsite('https://img.staticmb.com/logo.png'), false);
+    assert.equal(isStoredWebsite('https://www.magicbricks.com/agent/123'), false);
+    assert.equal(isStoredWebsite('https://arthrealty.in'), true);
+  });
+
+  it('records a specific website failure reason', () => {
+    assert.equal(websiteFailureReason({ ok: false, reason: 'fetch failed' }), 'website unreachable');
+    assert.equal(websiteFailureReason({ ok: true, sameBusiness: true, sameCity: false }), 'city not found on site');
+    const r = assessActivity({
+      name: 'Dreams Interior and Decoration',
+      address: 'Thane West',
+      city: 'Thane',
+      phone: '9975565971',
+      website: 'https://dreamsinterior.co.in',
+      in_selected_city: true
+    }, 'Thane', { websiteCheck: { ok: true, sameBusiness: true, sameCity: false, reason: 'Website did not show both the business name and the city.' } });
+    assert.equal(r.lead_status, 'Needs review');
+    assert.match(r.reason, /city not found on site/);
   });
 });

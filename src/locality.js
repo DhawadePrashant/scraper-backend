@@ -44,8 +44,10 @@ export function canonicalCity(text, searchedCity = '') {
   let locality = '';
   let city = '';
 
-  for (const [loc, mapped] of LOCALITY_CITY) {
-    if (hay.includes(loc)) {
+  const localities = [...LOCALITY_CITY].sort((a, b) => b[0].length - a[0].length);
+  for (const [loc, mapped] of localities) {
+    const re = new RegExp(`(?:^|\\s)${loc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s|$)`);
+    if (re.test(hay)) {
       locality = loc.replace(/\b\w/g, (m) => m.toUpperCase());
       if (mapped) city = mapped;
       break;
@@ -55,9 +57,10 @@ export function canonicalCity(text, searchedCity = '') {
   if (!city) {
     for (const name of [...CITY_NAMES].sort((a, b) => b.length - a.length)) {
       const n = norm(name);
-      // Ignore a city name that is only part of a road, e.g. "Mumbai Nashik Highway".
+      // Whole word only, and ignore a city name that is only part of a road.
+      const word = new RegExp(`(?:^|\\s)${n}(?:\\s|$)`);
       const road = new RegExp(`${n}\\s+(nashik\\s+)?(highway|road|expressway)`);
-      if (hay.includes(n) && !road.test(hay)) {
+      if (word.test(hay) && !road.test(hay)) {
         city = name;
         break;
       }
