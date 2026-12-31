@@ -89,7 +89,7 @@ export function classifyLead(name, record = {}) {
     if (HONORIFIC.test(n) || INDIAN_SURNAME.test(n) || words.length >= 2) {
       return { decision: 'person', entity_type: 'person', reason: 'The name looks like an individual, with no business or legal marker.' };
     }
-    return { decision: 'review', entity_type: 'review', reason: 'A single plain word with no business marker needs review.' };
+    return { decision: 'person', entity_type: 'person', reason: 'A single personal name with no business marker.' };
   }
 
   if (PROJECT.test(n)) {

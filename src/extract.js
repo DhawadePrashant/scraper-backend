@@ -39,7 +39,11 @@ export async function extractCompanies(page, adapter) {
           city: extra.city || '',
           source_url: extra.source_url || '',
           open: !!extra.open,
-          open_status: extra.open_status || ''
+          open_status: extra.open_status || '',
+          locality: extra.locality || '',
+          profile_url: extra.profile_url || '',
+          gst: extra.gst || '',
+          gst_status: extra.gst_status || ''
         });
       }
     };
@@ -61,18 +65,26 @@ export async function extractCompanies(page, adapter) {
       const mail = card.querySelector('a[href^="mailto:"]');
       const web = Array.from(card.querySelectorAll('a[href^="http"]')).map((a) => a.href)
         .find((href) => !/facebook|instagram|justdial|indiamart|sulekha|tradeindia|google|youtube/i.test(href));
-      const addr = card.querySelector('[class*="address"], [class*="Address"], ._address, .ag_location, [itemprop="address"]');
-      const link = el.closest('a') || card.querySelector('a[href]');
-      const cardText = (card.innerText || card.textContent || '').replace(/\s+/g, ' ');
-      const open = /(open now|open|operational)/i.test(cardText) && !/(permanently closed|struck off|dissolved)/i.test(cardText);
+      const addr = card.querySelector('[class*="address"], [class*="Address"], ._address, ._fAdre, .ag_location, .location-dc, [itemprop="address"]');
+      const tip = card.querySelector('[data-tooltip]');
+      const links = Array.from(card.querySelectorAll('a[href]')).map((a) => a.href);
+      const profile = links.find((href) => /\/profile\/|exportersindia\.com\/[a-z0-9-]+\/?$|sulekha\.com\/|indiamart\.com\/|nobroker\.in\/.+prjt-/i.test(href)) || '';
+      const own = links.find((href) => /^https?:/i.test(href) && !/facebook|instagram|justdial|indiamart|sulekha|tradeindia|google|youtube|exportersindia|realestateindia|nobroker|magicbricks|commonfloor|99acres|housing\.com|squareyards|naredco/i.test(href)) || '';
+      const cardText = Array.from(card.childNodes).map((n) => (n.innerText || n.textContent || '').trim()).filter(Boolean).join(' ');
+      const open = /(open now|open today|operational|\bopen\b)/i.test(cardText) && !/(permanently closed|struck off|dissolved)/i.test(cardText);
+      const gstStatus = /gst\s*(status)?\s*[:\-]?\s*active/i.test(cardText) ? 'Active' : '';
+      const address = (tip && tip.getAttribute('data-tooltip')) || (addr ? (addr.getAttribute('data-tooltip') || addr.textContent || '') : '');
       return {
         phone: tel ? (tel.getAttribute('href') || '').replace(/^tel:/i, '') : '',
         email: mail ? (mail.getAttribute('href') || '').replace(/^mailto:/i, '').split('?')[0] : '',
-        website: web || '',
-        address: addr ? (addr.getAttribute('data-tooltip') || addr.textContent || '').replace(/\s+/g, ' ').trim() : '',
-        source_url: link?.href || '',
+        website: own || (web && !/exportersindia|realestateindia|nobroker|magicbricks|commonfloor|sulekha|indiamart/i.test(web) ? web : ''),
+        address: String(address || '').replace(/\s+/g, ' ').trim(),
+        locality: address ? String(address).replace(/\s+/g, ' ').trim() : '',
+        source_url: profile || (el.closest('a')?.href) || '',
+        profile_url: profile,
         open,
-        open_status: open ? 'Open' : ''
+        open_status: open ? 'Open' : '',
+        gst_status: gstStatus
       };
     };
 

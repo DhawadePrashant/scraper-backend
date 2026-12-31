@@ -21,6 +21,22 @@ npm run db:clear -- --yes
 
 `db:clear` refuses to run without `--yes`. It was not run as part of this change.
 
+## Operating signs accepted per source
+
+Active still requires city proof, a phone or a verified own website, and one operating sign. These are the signs accepted when the page actually shows them:
+
+| Source | Contact collected | Operating sign accepted |
+|---|---|---|
+| ExportersIndia | Profile address, profile phone, own website. The site helpline is ignored. | Own website live and showing the name and city, or GST status Active, or Open/Operational text. Years in business and a Verified badge are stored only. |
+| RealEstateIndia | Profile address, own website. The shared `+91-8929175327` line is not treated as the company phone. | Own website showing the name and city, or GST status Active, or Open text. RERA "Not Available" is not an operating sign. |
+| IndiaMART | Listing/profile phone, including virtual PNS numbers (`+91-79` / `+91-80`), marked as such. Address and city from the card or profile. | GST status Active shown on the page, or own website showing name and city. TrustSEAL and a GST Verified badge alone are not enough. |
+| NoBroker | Builder name and project locality. A nobroker.in project URL is not an own website. | Developer official website, if the project page shows one, and that site shows the name and city. |
+| NAREDCO | Member company name. City is not assumed from a national roll. | Own website showing the name and city, if a member page or site provides one. Membership alone is not city proof. |
+| MagicBricks, CommonFloor, Sulekha | Profile phone, address, own website when the profile page exposes them. | Open/Operational, GST Active, or own website showing name and city. |
+| 99acres, Housing, SquareYards, Justdial, TradeIndia | Same rules when a profile is reachable. Blocked pages are not bypassed. | Same as above. No sample data. |
+
+Probe runs do not write leads or review rows.
+
 Environment: `PORT` (default `5174`), `OUT_DIR` (default `./output`).
 
 ## Files

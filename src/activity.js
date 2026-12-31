@@ -26,24 +26,29 @@ export function assessActivity(record, city, { websiteCheck = null } = {}) {
     };
   }
 
-  const inCity = cityMentioned(record, city) || record.service_listing_in_city === true;
-  const phoneOk = !!normalizePhone(record.phone);
-  const ownSite = mainDomain(record.website);
+  const unknownCity = !city || /^unknown$/i.test(String(city)) || record.city_unknown === true;
+  const inCity = !unknownCity && record.in_selected_city !== false
+    && (cityMentioned(record, city) || record.service_listing_in_city === true || record.in_selected_city === true);
+  const phoneNorm = normalizePhone(record.phone);
+  const phoneOk = !!phoneNorm && record.phone_is_directory !== true;
   const websiteOk = websiteCheck?.ok === true && websiteCheck.sameBusiness && websiteCheck.sameCity;
   const contactOk = phoneOk || websiteOk;
+  const gstActive = /^active$/i.test(String(record.gst_status || ''));
   const operates = record.open === true
     || OPEN.test(String(record.open_status || ''))
+    || gstActive
     || websiteOk;
 
   const checked_at = new Date().toISOString();
-  const proof_url = websiteOk ? (websiteCheck.url || record.website) : (record.source_url || '');
+  const proof_url = record.proof_url || (websiteOk ? (websiteCheck.url || record.website) : (record.source_url || ''));
 
   if (inCity && contactOk && operates) {
     return { lead_status: 'Active', reason: 'City, contact and a current operating sign are present.', proof_url, checked_at };
   }
 
   const missing = [];
-  if (!inCity) missing.push('no address or service listing in the selected city');
+  if (unknownCity) missing.push('city is unknown');
+  else if (!inCity) missing.push('no address or service listing in the selected city');
   if (!contactOk) missing.push('no valid phone and no confirmed own website');
   if (!operates) missing.push('no sign that the firm operates now');
   if (String(record.company_status || record.status || '').toLowerCase() === 'active' && !inCity) {
@@ -66,10 +71,8 @@ export async function checkWebsite(website, { name, city, timeoutMs = 8000, fetc
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    let res = await fetchImpl(url, { method: 'HEAD', redirect: 'follow', signal: ctrl.signal }).catch(() => null);
-    if (!res || res.status >= 400 || res.status === 405) {
-      res = await fetchImpl(url, { method: 'GET', redirect: 'follow', signal: ctrl.signal });
-    }
+    // GET is required: a HEAD response has no body to confirm the name and city.
+    const res = await fetchImpl(url, { method: 'GET', redirect: 'follow', signal: ctrl.signal });
     if (!res || res.status >= 400) {
       return { ok: false, sameBusiness: false, sameCity: false, url, reason: `Website returned ${res?.status || 'no response'}.` };
     }

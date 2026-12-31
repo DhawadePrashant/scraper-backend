@@ -32,6 +32,8 @@ export function decodeBrokenEntities(value) {
 export function cleanCompanyDisplayName(raw) {
   const raw_name = raw == null ? '' : String(raw);
   let s = decodeBrokenEntities(raw_name);
+  s = s.replace(/\([^)]*(member|director|council|secretary|treasurer|signatory|chairman|partner)[^)]*\)/ig, ' ');
+  s = s.replace(/\b(governing council member|authorised signatory|authorized signatory)\b/ig, ' ');
   s = s.replace(/[\u200B-\u200D\uFEFF]/g, '');
   s = s.replace(/&/g, ' and ');
   s = s.replace(/[.'’‘`]/g, '');
@@ -41,6 +43,9 @@ export function cleanCompanyDisplayName(raw) {
   if (!s) return { name: '', raw_name, rejected: true, reason: 'The name is empty after cleaning.' };
   if (/^\d+$/.test(s.replace(/\s+/g, ''))) {
     return { name: s, raw_name, rejected: true, reason: 'The name is only numbers.' };
+  }
+  if (/^(sulekha(\.com)?|sulekhacom|indiamart|magicbricks|nobroker|justdial|exportersindia|realestateindia|commonfloor|99acres|housing|squareyards|tradeindia|naredco)$/i.test(s.replace(/\s+/g, ''))) {
+    return { name: s, raw_name, rejected: true, reason: 'The text is site branding, not a company name.' };
   }
   if (PAGE_TEXT.test(s) || TOP_LIST.test(s) || /^top \d+ companies in /i.test(s)) {
     return { name: s, raw_name, rejected: true, reason: 'The text is page furniture, not a company name.' };

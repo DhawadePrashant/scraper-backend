@@ -17,6 +17,9 @@ import { cleanCompanyDisplayName } from './clean-name.js';
 import { assessActivity, checkWebsite } from './activity.js';
 import { DurableQueue, isDatabaseError, withDbRetry } from './db-queue.js';
 import { planRounds } from './rounds.js';
+import { canonicalCity } from './locality.js';
+import { parseProfileHtml, mergeProfile, profileUrlOf, DIRECTORY_PHONES } from './profile.js';
+import { normalizePhone } from './normalize.js';
 import { ENTITY_TYPES, classifyLead } from './classify.js';
 import { attachNetworkHarvester, harvestInlineState, harvestJson, harvestRecords } from './netharvest.js';
 import { SITES, resolveSites } from './sites.js';
@@ -164,6 +167,7 @@ export class ScrapeRun {
   }
 
   async connectRegistry() {
+    if (this.opts.probe) { this.useDb = false; return; }
     if (!this.registry) this.registry = await getRegistry();
     else if (!await this.registry.connected) await this.registry.connect();
     for (const id of this.siteIds) await this.registry.ensureSource(id);
@@ -466,10 +470,12 @@ export class ScrapeRun {
 
       const rows = found.map((f) => ({
         name: f.name, strategy: f.strategy, source: site.label,
-        city: f.city || city.name, category, url: usedUrl,
+        city: f.city || '', searched_city: city.name, category, url: usedUrl,
         phone: f.phone || '', email: f.email || '', website: f.website || '',
-        address: f.address || '', source_url: f.source_url || usedUrl,
-        open: !!f.open, open_status: f.open_status || '', status: f.status || ''
+        address: f.address || '', locality: f.locality || f.city || '',
+        source_url: f.source_url || usedUrl, profile_url: f.profile_url || '',
+        open: !!f.open, open_status: f.open_status || '', status: f.status || '',
+        gst: f.gst || '', gst_status: f.gst_status || ''
       }));
       for (const r of rows) {
         this.rawRows.push(r);
@@ -478,7 +484,8 @@ export class ScrapeRun {
       }
       if (this.dbQueue.length >= 250) await this.flushRawToDb();
       this.stats.raw += rows.length;
-      const saved = await this.persistRows(siteId, site, rows);
+      const enriched = this.opts.probe ? rows : await this.enrichRows(page, siteId, site, rows);
+      const saved = await this.persistRows(siteId, site, enriched);
       if (rows.length) this.stats.ok++; else this.stats.empty++;
       return { found: rows, usedUrl, status: lastStatus, saved };
     } catch (err) {
@@ -532,7 +539,48 @@ export class ScrapeRun {
     if (!left.length) this.dbLost = false;
   }
 
+  async enrichRows(page, siteId, site, rows) {
+    const out = [];
+    const seen = this.profileSeen || (this.profileSeen = new Set());
+    for (const row of rows) {
+      let next = { ...row };
+      const phoneNorm = normalizePhone(next.phone);
+      if (phoneNorm && DIRECTORY_PHONES.has(phoneNorm)) {
+        next.phone = '';
+        next.phone_is_directory = true;
+      }
+      const profile = profileUrlOf(next);
+      const needs = profile && (!next.phone || !next.address || !next.website);
+      const budget = this.opts.maxPagesPerSource || 20;
+      if (needs && !seen.has(profile) && (this.pagesBySite[siteId] || 0) < budget) {
+        seen.add(profile);
+        try {
+          const limiter = await this.limiterFor(siteId);
+          const html = await limiter.run(async () => {
+            const detail = await page.context().newPage();
+            try {
+              await detail.goto(profile, { waitUntil: 'domcontentloaded', timeout: 25000 });
+              return await detail.content();
+            } finally {
+              await detail.close().catch(() => {});
+            }
+          });
+          this.pagesBySite[siteId] = (this.pagesBySite[siteId] || 0) + 1;
+          next = mergeProfile(next, parseProfileHtml(html, profile));
+        } catch (err) {
+          this.log('warn', `${siteId}: profile page skipped (${err.message.split('\n')[0]})`);
+        }
+      } else if (profile) {
+        next.proof_url = profile;
+        next.source_url = profile;
+      }
+      out.push(next);
+    }
+    return out;
+  }
+
   async persistRows(siteId, site, rows) {
+    if (this.opts.probe) return { created: 0, duplicates: 0 };
     if (!this.registry && !this.queue) return { created: 0, duplicates: 0 };
     let created = 0;
     let duplicates = 0;
@@ -564,6 +612,30 @@ export class ScrapeRun {
         continue;
       }
       const entity = 'company';
+      const profileUrl = String(row.profile_url || row.source_url || '');
+      const profilePlace = canonicalCity(`${profileUrl} ${row.address || ''} ${row.locality || ''}`, '');
+      const listingPlace = canonicalCity(`${row.address || ''} ${row.locality || ''} ${row.city || ''}`, row.searched_city || '');
+      const searched = String(row.searched_city || '').toLowerCase();
+      const urlCity = canonicalCity(profileUrl, '');
+      const foreignProfile = /nashik|sangli|pune|mumbai|delhi|bengaluru|bangalore/i.test(profileUrl)
+        && !new RegExp(searched.replace(/\s+/g, '[- ]'), 'i').test(profileUrl)
+        && !/thane|kalyan|bhiwandi|ambernath|dombiv/i.test(profileUrl);
+      let place = listingPlace;
+      if (!urlCity.unknown && urlCity.city && urlCity.city.toLowerCase() !== searched) {
+        place = { ...urlCity, inSelectedCity: false };
+      } else if (foreignProfile) {
+        place = { city: '', locality: listingPlace.locality, inSelectedCity: false, unknown: true };
+      } else if (!profilePlace.unknown && profilePlace.city) {
+        place = { ...profilePlace, inSelectedCity: profilePlace.city.toLowerCase() === searched };
+      }
+      row.locality = place.locality || row.locality || '';
+      row.city = place.city || '';
+      row.city_unknown = place.unknown;
+      row.in_selected_city = place.inSelectedCity;
+      if (normalizePhone(row.phone) && DIRECTORY_PHONES.has(normalizePhone(row.phone))) {
+        row.phone = '';
+        row.phone_is_directory = true;
+      }
 
       let websiteCheck = null;
       if (row.website && this.opts.checkWebsites !== false && !this.opts.probe) {
@@ -571,7 +643,7 @@ export class ScrapeRun {
       } else if (row.website && this.opts.websiteChecker) {
         websiteCheck = await this.opts.websiteChecker(row.website, { name, city: row.city });
       }
-      const activity = assessActivity({ ...row, name }, row.city, { websiteCheck });
+      const activity = assessActivity({ ...row, name }, row.searched_city || row.city, { websiteCheck });
       if (activity.lead_status === 'Rejected') {
         const rec = { name, raw_name: cleaned.raw_name, city: row.city, source: site.label, reason: activity.reason, decision: 'reject' };
         this.rejected++;
@@ -579,9 +651,14 @@ export class ScrapeRun {
         continue;
       }
       if (activity.lead_status !== 'Active') {
+        if (this.registry) {
+          const known = await this.dbCall(() => this.registry.findExisting({ company_name: name, phone: row.phone, website: row.website, city: row.city || row.searched_city }));
+          if (known?.lead) continue;
+        }
         const rec = {
           name, raw_name: cleaned.raw_name, city: row.city, source: site.label,
           phone: row.phone, website: row.website, address: row.address,
+          locality: row.locality, searched_city: row.searched_city,
           reason: activity.reason, proof_url: activity.proof_url, checked_at: activity.checked_at
         };
         this.needsReview++;
@@ -606,7 +683,8 @@ export class ScrapeRun {
         keyword_match: re,
         lead_status: 'Active',
         proof_url: activity.proof_url,
-        checked_at: activity.checked_at
+        checked_at: activity.checked_at,
+        locality: row.locality || ''
       };
 
       if (!this.registry) {
@@ -642,6 +720,7 @@ export class ScrapeRun {
         this.activeCount++;
         this.sourceRunNew[siteId] = (this.sourceRunNew[siteId] || 0) + 1;
       }
+      if (this.registry) await this.dbCall(() => this.registry.closeReview(name, row.city));
     }
     if (this.registry) {
       const n = await this.dbCall(() => this.registry.countLeads());

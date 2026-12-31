@@ -409,6 +409,8 @@ export class Registry {
     await this.db.collection('source_settings').createIndex({ source_id: 1 }, { unique: true }).catch(() => {});
     await this.db.collection('source_usage').createIndex({ source_id: 1, day: 1 }, { unique: true }).catch(() => {});
     await this.db.collection('source_cursors').createIndex({ source_id: 1, search_key: 1 }, { unique: true }).catch(() => {});
+    await this.db.collection('review_names').createIndex({ cleaned_name: 1, city_key: 1 }, { unique: true, name: 'review_name_city_uq' }).catch(() => {});
+    await this.db.collection('rejected_names').createIndex({ cleaned_name: 1, city_key: 1 }, { unique: true, name: 'rejected_name_city_uq' }).catch(() => {});
   }
 
   async ensureSource(sourceId, defaults = {}) {
@@ -535,12 +537,42 @@ export class Registry {
     return docs.map(docToLead);
   }
 
+  reviewKey(row) {
+    return {
+      cleaned_name: cleanCompanyName(row.name || row.company_name || ''),
+      city_key: normalizeCity(row.city || '')
+    };
+  }
+
   async saveRejected(row) {
-    await this.db.collection('rejected_names').insertOne({ ...row, created_at: new Date().toISOString() });
+    const key = this.reviewKey(row);
+    if (!key.cleaned_name) return;
+    await this.db.collection('rejected_names').updateOne(
+      key,
+      { $setOnInsert: { ...row, ...key, created_at: new Date().toISOString() }, $set: { updated_at: new Date().toISOString() } },
+      { upsert: true }
+    );
   }
 
   async saveReview(row) {
-    await this.db.collection('review_names').insertOne({ ...row, status: 'open', created_at: new Date().toISOString() });
+    const key = this.reviewKey(row);
+    if (!key.cleaned_name) return;
+    const col = this.db.collection('review_names');
+    const existing = await col.findOne(key);
+    if (!existing) {
+      await col.updateOne(key, { $setOnInsert: { ...row, ...key, status: 'open', created_at: new Date().toISOString() } }, { upsert: true });
+      return;
+    }
+    const fill = {};
+    for (const field of ['phone', 'website', 'address', 'locality', 'proof_url', 'reason']) {
+      if (!existing[field] && row[field]) fill[field] = row[field];
+    }
+    if (Object.keys(fill).length) await col.updateOne({ _id: existing._id }, { $set: { ...fill, updated_at: new Date().toISOString() } });
+  }
+
+  async closeReview(name, city) {
+    const key = this.reviewKey({ name, city });
+    await this.db.collection('review_names').updateOne(key, { $set: { status: 'moved_to_active', updated_at: new Date().toISOString() } });
   }
 
   async listRejected(limit = 200) {
