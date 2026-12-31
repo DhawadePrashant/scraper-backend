@@ -11,9 +11,12 @@ export async function backupMongo(registry, outDir) {
     const docs = await registry.db.collection(name).find({}).toArray();
     fs.writeFileSync(path.join(dir, `${name}.json`), JSON.stringify(docs, null, 2), 'utf8');
   }
+  // Output files go in a subfolder so output/companies.json cannot overwrite the companies collection dump.
+  const filesDir = path.join(dir, 'output-files');
+  fs.mkdirSync(filesDir, { recursive: true });
   for (const file of ['companies.json', 'companies.csv', 'companies.txt', 'raw.jsonl']) {
     const src = path.join(outDir, file);
-    if (fs.existsSync(src)) fs.copyFileSync(src, path.join(dir, file));
+    if (fs.existsSync(src)) fs.copyFileSync(src, path.join(filesDir, file));
   }
   fs.writeFileSync(path.join(dir, 'MONGODUMP.txt'), [
     'To take a full Atlas dump as well:',
