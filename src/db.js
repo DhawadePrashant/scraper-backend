@@ -485,7 +485,14 @@ export class Registry {
         status: patch.status ?? cur.status ?? 'Completed',
         message: patch.message ?? cur.message ?? '',
         new_companies: patch.newCompanies ?? cur.new_companies ?? 0,
+        active_companies: patch.activeCompanies ?? cur.active_companies ?? 0,
+        needs_review: patch.needsReview ?? cur.needs_review ?? 0,
+        rejected: patch.rejected ?? cur.rejected ?? 0,
         duplicates_skipped: patch.duplicatesSkipped ?? cur.duplicates_skipped ?? 0,
+        current_city: patch.currentCity ?? cur.current_city ?? '',
+        page: patch.page ?? cur.page ?? 0,
+        cities_done: patch.citiesDone ?? cur.cities_done ?? 0,
+        cities_total: patch.citiesTotal ?? cur.cities_total ?? 0,
         limit_used: patch.limitUsed ?? cur.limit_used ?? 0,
         limit_total: patch.limitTotal ?? cur.limit_total ?? null,
         next_reset_at: patch.nextResetAt ?? cur.next_reset_at ?? null,
@@ -495,25 +502,38 @@ export class Registry {
     );
   }
 
-  async statusSnapshot(sourceIds, labels = {}) {
+  async statusSnapshot(sourceIds, labels = {}, plan = null) {
     const sources = [];
+    const planCities = Array.isArray(plan?.cities) ? plan.cities : [];
     for (const id of sourceIds) {
       const settings = await this.ensureSource(id);
       const runtime = await this.db.collection('source_runtime').findOne({ source_id: id }) || {};
+      const label = labels[id] || id;
+      const cursor = await this.db.collection('source_cursors').find({ source_id: id }).sort({ updated_at: -1 }).limit(1).next();
+      const currentCity = runtime.current_city || cursor?.city || '';
+      const page = runtime.page || cursor?.page || 0;
+      const cityIndex = currentCity ? planCities.findIndex((c) => String(c).toLowerCase() === String(currentCity).toLowerCase()) : -1;
+      const citiesDone = runtime.cities_done || (cityIndex >= 0 ? cityIndex : 0);
+      const citiesTotal = runtime.cities_total || planCities.length || 0;
+      const needsReview = await this.db.collection('review_names').countDocuments({ status: 'open', source: label });
+      const rejected = await this.db.collection('rejected_names').countDocuments({ source: label });
+      const activeCompanies = await this.leads().countDocuments({
+        $or: [{ source_id: id }, { source: label }, { sources: label }]
+      });
       sources.push({
         id,
-        label: labels[id] || id,
+        label,
         status: runtime.status || 'Completed',
         message: runtime.message || (settings.enabled ? 'Idle.' : 'This source is turned off.'),
-        newCompanies: runtime.new_companies || 0,
-        activeCompanies: runtime.active_companies || runtime.new_companies || 0,
-        needsReview: runtime.needs_review || 0,
+        newCompanies: runtime.new_companies || activeCompanies,
+        activeCompanies: runtime.active_companies || activeCompanies,
+        needsReview,
         duplicatesSkipped: runtime.duplicates_skipped || 0,
-        rejected: runtime.rejected || 0,
-        currentCity: runtime.current_city || '',
-        page: runtime.page || 0,
-        citiesDone: runtime.cities_done || 0,
-        citiesTotal: runtime.cities_total || 0,
+        rejected,
+        currentCity,
+        page,
+        citiesDone,
+        citiesTotal,
         limitUsed: await this.usageToday(id),
         limitTotal: settings.dailyLimit,
         nextResetAt: runtime.next_reset_at || nextResetIst(),

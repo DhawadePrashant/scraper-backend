@@ -320,12 +320,12 @@ const routes = {
   'GET /api/status': async (req, res) => {
     const labels = Object.fromEntries(SITE_IDS.map((id) => [id, SITES[id].label]));
     try {
-      const snap = await (await registry()).statusSnapshot(SITE_IDS, labels);
-      try {
-        const plan = JSON.parse(fs.readFileSync(path.join(OUT, 'run-plan.json'), 'utf8'));
-        snap.currentRound = plan.round || null;
-        snap.totalRounds = Array.isArray(plan.rounds) ? plan.rounds.length : null;
-      } catch { /* no plan yet */ }
+      let plan = null;
+      try { plan = JSON.parse(fs.readFileSync(path.join(OUT, 'run-plan.json'), 'utf8')); } catch { /* no plan yet */ }
+      const snap = await (await registry()).statusSnapshot(SITE_IDS, labels, plan);
+      snap.currentRound = plan?.round || null;
+      snap.totalRounds = Array.isArray(plan?.rounds) ? plan.rounds.length : null;
+      snap.roundCities = Array.isArray(plan?.rounds) && plan.round ? (plan.rounds[plan.round - 1] || []) : [];
       json(res, 200, snap);
     } catch (err) {
       json(res, 200, {

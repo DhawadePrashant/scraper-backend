@@ -322,15 +322,43 @@ export class ScrapeRun {
     this.sourceReasons[siteId] = { status, message };
     if (!this.registry) return;
     const settings = await this.registry.getSettings(siteId);
+    const progress = this.sourceProgress[siteId] || {};
+    const label = this.siteMap[siteId]?.label || siteId;
+    let needsReview = 0;
+    let rejected = 0;
+    let activeCompanies = this.sourceRunNew[siteId] || 0;
+    try {
+      needsReview = await this.registry.db.collection('review_names').countDocuments({ status: 'open', source: label });
+      rejected = await this.registry.db.collection('rejected_names').countDocuments({ source: label });
+      activeCompanies = await this.registry.leads().countDocuments({ $or: [{ source_id: siteId }, { source: label }, { sources: label }] });
+    } catch { /* status still updates with in-memory counts */ }
     await this.registry.setRuntime(siteId, {
       status,
       message,
       newCompanies: this.sourceRunNew[siteId] || 0,
+      activeCompanies,
+      needsReview,
+      rejected,
       duplicatesSkipped: this.sourceDupes[siteId] || 0,
+      currentCity: progress.city || '',
+      page: progress.page || 0,
+      citiesDone: progress.citiesDone || 0,
+      citiesTotal: this.cities.length,
       limitUsed: await this.registry.usageToday(siteId),
       limitTotal: settings.dailyLimit,
       nextResetAt: nextResetIst()
     });
+  }
+
+  noteProgress(siteId, job) {
+    const city = job?.city?.name || '';
+    const idx = this.cities.findIndex((c) => c.name === city);
+    this.sourceProgress[siteId] = {
+      city,
+      page: job?.page || 0,
+      citiesDone: idx >= 0 ? idx : 0,
+      citiesTotal: this.cities.length
+    };
   }
 
   /* ---------------------------- scraping ---------------------------- */
@@ -897,15 +925,20 @@ export class ScrapeRun {
             if (i >= jobs.length) break;
             const job = jobs[i];
 
+            this.noteProgress(siteId, job);
             const skip = await this.skipReason(siteId);
             if (skip) {
               this.stats.skipped++;
               if (this.registry) await this.registry.saveCursor(siteId, this.searchKey, {
                 category: job.category, city: job.city.name, page: job.page, jobIndex: i
               });
+              const roundLimit = /maxPagesPerSource/i.test(skip);
               const limitHit = /limit reached|maxPagesPerSource/i.test(skip);
-              await this.markSource(siteId, limitHit ? 'Limit reached' : (this.pausedSites.has(siteId) ? statusFromPause(this.pausedSites.get(siteId)) : 'Completed'),
-                plainReason(skip));
+              await this.markSource(
+                siteId,
+                roundLimit ? 'Round limit reached' : (limitHit ? 'Limit reached' : (this.pausedSites.has(siteId) ? statusFromPause(this.pausedSites.get(siteId)) : 'Completed')),
+                roundLimit ? 'Round limit reached, waiting for next round' : plainReason(skip)
+              );
               await this.recordJob(job, { found: [], skipped: true }, `skipped (${skip})`);
               continue;
             }
@@ -923,9 +956,11 @@ export class ScrapeRun {
               (this.exhaustedCities ||= new Set()).add(cityKey);
             }
 
+            this.noteProgress(siteId, job);
             if (this.registry) await this.registry.saveCursor(siteId, this.searchKey, {
               category: job.category, city: job.city.name, page: job.page, jobIndex: i + 1
             });
+            await this.markSource(siteId, this.sourceReasons[siteId]?.status || 'Running', this.sourceReasons[siteId]?.message || 'Collecting companies.');
 
             if (res.rateLimited) {
               const limiter = await this.limiterFor(siteId);
@@ -970,6 +1005,16 @@ export class ScrapeRun {
       for (let r = startRound; r <= this.totalRounds && !this.stopRequested; r++) {
         this.round = r;
         this.pagesBySite = {};
+        for (const id of this.siteIds) {
+          const reason = this.pausedSites.get(id) || '';
+          if (/maxPagesPerSource/i.test(reason)) {
+            this.pausedSites.delete(id);
+            if (this.siteStatus[id]) {
+              this.siteStatus[id].paused = false;
+              this.siteStatus[id].pauseReason = null;
+            }
+          }
+        }
         const roundNames = new Set(allRounds[r - 1] || this.cities.map((c) => c.name));
         const jobsBySite = new Map(this.siteIds.map((id) => [id, []]));
         for (const job of this.jobs) {
@@ -1034,6 +1079,7 @@ function searchKeyFor(run) {
 }
 
 function statusFromPause(reason) {
+  if (/maxPagesPerSource/i.test(reason || '')) return 'Round limit reached';
   if (/limit/i.test(reason || '')) return 'Limit reached';
   if (/captcha|block|403|429|rate/i.test(reason || '')) return 'Blocked';
   return 'Error';
@@ -1044,7 +1090,7 @@ function plainReason(reason) {
   if (/turned off/i.test(r)) return 'This source is turned off.';
   if (/daily limit/i.test(r)) return 'This source reached its daily limit. Other sources keep going.';
   if (/per-run limit/i.test(r)) return 'This source reached its limit for this run. Other sources keep going.';
-  if (/maxPagesPerSource/i.test(r)) return 'This source reached its page limit for this run.';
+  if (/maxPagesPerSource/i.test(r)) return 'Round limit reached, waiting for next round';
   if (/429|rate limited/i.test(r)) return 'This source asked us to slow down. It is paused after retries.';
   if (/403|captcha|block/i.test(r)) return 'This source blocked automated access. It was paused and not bypassed.';
   if (/overall target/i.test(r)) return 'The target number of companies is already filled.';
