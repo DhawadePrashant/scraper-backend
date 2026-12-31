@@ -46,6 +46,20 @@ describe('looksBlocked', () => {
 });
 
 describe('SourceLimiter', () => {
+  it('can drop to one in-flight request after a rate limit', async () => {
+    const limiter = new SourceLimiter({ concurrency: 3, minDelayMs: 0, maxDelayMs: 0 });
+    limiter.concurrency = 1;
+    let active = 0;
+    let peak = 0;
+    await Promise.all([1, 2, 3].map(() => limiter.run(async () => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise((r) => setTimeout(r, 20));
+      active--;
+    })));
+    assert.equal(peak, 1);
+  });
+
   it('never exceeds the configured concurrency', async () => {
     const limiter = new SourceLimiter({ concurrency: 1, minDelayMs: 20, maxDelayMs: 30 });
     let inFlight = 0;

@@ -13,7 +13,13 @@ npm install          # also installs Chromium via postinstall
 npm start            # API on http://localhost:5174
 npm run dev          # same, with --watch
 npm test             # throttle, retry, and local company-name scrape tests
+npm run probe:live -- --keyword "real estate agents" --city Thane --max 5
+npm run test:live -- --cities Thane,Pune --pages 1
+npm run resume
+npm run db:clear -- --yes
 ```
+
+`db:clear` refuses to run without `--yes`. It was not run as part of this change.
 
 Environment: `PORT` (default `5174`), `OUT_DIR` (default `./output`).
 

@@ -13,8 +13,13 @@ import { ScrapeRun } from '../src/runner.js';
 import { startTestMongo, stopTestMongo } from './setup-mongo.js';
 import { closeRegistry } from '../src/db.js';
 
-function listingPage(names) {
-  const items = names.map((n) => `<div class="company-name">${n}</div>`).join('\n');
+function listingPage(names, city = 'delhi') {
+  const phoneFor = (n) => {
+    let h = 0;
+    for (const ch of n) h = (h * 33 + ch.charCodeAt(0)) >>> 0;
+    return '9' + String(h % 1000000000).padStart(9, '0');
+  };
+  const items = names.map((n) => `<div class="company-name"><span class="nm">${n}</span><a href="tel:${phoneFor(n)}">call</a><span class="address">12 MG Road, ${city}</span><span class="open">Open</span></div>`).join('\n');
   return `<!doctype html><html><head><title>Agents</title></head><body>${items}</body></html>`;
 }
 
@@ -63,7 +68,7 @@ describe('ScrapeRun against a local source', () => {
         'Login'
       ];
       res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end(listingPage(names));
+      res.end(listingPage(names, city));
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     port = server.address().port;
@@ -83,7 +88,7 @@ describe('ScrapeRun against a local source', () => {
         waitFor: 'domcontentloaded',
         scroll: false,
         noHeuristic: true,
-        selectors: ['.company-name'],
+        selectors: ['.company-name .nm'],
         categories: {
           agents: [
             (c, p) => `http://127.0.0.1:${port}/list?city=${c.slug}&page=${p}`

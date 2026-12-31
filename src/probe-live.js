@@ -4,16 +4,17 @@
  *
  *   npm run probe:live -- --keyword "real estate agents" --city Thane --max 5
  */
+import './env.js';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SITES, SITE_IDS } from './sites.js';
 import { ScrapeRun } from './runner.js';
 import { classifyLead } from './classify.js';
-import { cleanName } from './filter.js';
-import { loadEnv } from './env.js';
+import { cleanName, refine } from './filter.js';
+import { closeDb } from './db.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-loadEnv(ROOT);
 
 function parseArgs(argv) {
   const a = {};
@@ -51,7 +52,7 @@ const max = Math.max(1, Math.min(5, Number(args.max) || 5));
 const out = path.resolve(ROOT, args.out || path.join('output', 'probe-live'));
 
 console.log(`Live probe: keyword="${keyword}" city="${city}" max=${max}`);
-console.log('A source is Working only when this run returned real companies.\n');
+console.log('A source is Working only when this run extracted real companies from that source.\n');
 
 const rows = [];
 
@@ -60,7 +61,6 @@ for (const id of SITE_IDS) {
   const category = categoryFor(keyword, site);
   const run = new ScrapeRun({
     sites: id,
-    siteMap: undefined,
     cities: [city],
     categories: [category],
     pages: 1,
@@ -80,42 +80,40 @@ for (const id of SITE_IDS) {
     error = e.message.split('\n')[0];
   }
 
-  const companies = (await run.companies())
-    .filter((c) => classifyLead(cleanName(c.company_name || c.company), c).decision === 'company')
-    .slice(0, max);
+  const extracted = refine(
+    (run.rawRows || []).filter((r) => r.source === site.label),
+    { include: ['company'] }
+  ).filter((c) => classifyLead(cleanName(c.company), c).decision === 'company').slice(0, max);
+
   const status = run.siteStatus[id] || {};
   const pause = status.pauseReason || run.pausedSites.get(id) || '';
-  const sample = companies.map((c) => c.company_name || c.company).slice(0, 3).join('; ');
+  const sample = extracted.map((c) => c.company).slice(0, 3).join('; ');
 
   let label = 'Broken';
   let cause = '';
   let fix = '';
-  if (companies.length) {
+  if (extracted.length) {
     label = 'Working';
-    cause = `Returned ${companies.length} real compan${companies.length === 1 ? 'y' : 'ies'}.`;
+    cause = `This run extracted ${extracted.length} real compan${extracted.length === 1 ? 'y' : 'ies'} from this source.`;
     fix = 'None.';
   } else if (/403|429|captcha|block|access denied|rate limited/i.test(`${pause} ${error}`)) {
-    label = 'Blocked from cloud test machine, needs laptop test';
-    cause = pause || error || 'The site refused automated access from this machine.';
-    fix = 'Re-run this probe on the laptop in India. Do not bypass the block.';
+    label = 'Blocked';
+    cause = pause || error || 'The site refused automated access.';
+    fix = 'Do not bypass the block. Re-check later.';
   } else if (error) {
     label = 'Broken';
     cause = error;
     fix = 'Check the URL, selectors and network error, then re-probe.';
-  } else if (status.empty || status.ok === 0) {
-    label = 'Broken';
-    cause = pause || 'The page loaded but no company names were extracted.';
-    fix = 'Update that source URL or selectors in src/sites.js after a laptop probe.';
   } else {
     label = 'Broken';
-    cause = 'No real companies were kept after classification.';
-    fix = 'Inspect the probe dump and tighten selectors so firm names are captured.';
+    cause = pause || 'The page loaded but this source returned no company names.';
+    fix = 'Update that source URL or selectors in src/sites.js after a probe.';
   }
 
   rows.push({
     source: site.label,
     status: label,
-    error: error || pause || (companies.length ? '' : 'no companies'),
+    error: error || pause || (extracted.length ? '' : 'no companies'),
     cause,
     fix,
     sample
@@ -123,14 +121,19 @@ for (const id of SITE_IDS) {
 }
 
 console.log(
-  pad('Source', 22) + pad('Status', 52) + pad('Exact error', 42) + pad('Cause', 48) + 'Fix'
+  pad('Source', 22) + pad('Status', 16) + pad('Exact error', 42) + pad('Cause', 56) + 'Fix'
 );
-console.log('-'.repeat(180));
+console.log('-'.repeat(160));
 for (const r of rows) {
-  console.log(pad(r.source, 22) + pad(r.status, 52) + pad(r.error, 42) + pad(r.cause, 48) + r.fix);
+  console.log(pad(r.source, 22) + pad(r.status, 16) + pad(r.error, 42) + pad(r.cause, 56) + r.fix);
   if (r.sample) console.log(`${''.padEnd(22)}sample: ${r.sample}`);
 }
 
 const working = rows.filter((r) => r.status === 'Working').length;
+fs.mkdirSync(out, { recursive: true });
+fs.writeFileSync(path.join(out, 'working.json'), JSON.stringify(rows, null, 2));
 console.log(`\n${working} of ${rows.length} sources returned real companies in this live test.`);
 console.log('Do not treat this as "all working" unless every source is Working.');
+
+await closeDb().catch(() => {});
+process.exit(0);

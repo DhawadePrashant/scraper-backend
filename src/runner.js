@@ -13,6 +13,10 @@ import path from 'node:path';
 import { launchBrowser, newContext, autoScroll, dismissPopups, sleep } from './browser.js';
 import { extractNames, extractCompanies, readResultCount } from './extract.js';
 import { refine, cleanName, isJunk, isRealEstateName } from './filter.js';
+import { cleanCompanyDisplayName } from './clean-name.js';
+import { assessActivity, checkWebsite } from './activity.js';
+import { DurableQueue, isDatabaseError, withDbRetry } from './db-queue.js';
+import { planRounds } from './rounds.js';
 import { ENTITY_TYPES, classifyLead } from './classify.js';
 import { attachNetworkHarvester, harvestInlineState, harvestJson, harvestRecords } from './netharvest.js';
 import { SITES, resolveSites } from './sites.js';
@@ -58,6 +62,7 @@ export const DEFAULTS = {
   headful: false,
   proxy: null,
   resume: false,
+  workingOnly: false,
   out: null
 };
 
@@ -111,6 +116,24 @@ export class ScrapeRun {
     this.siteStatus = {};
     this.pausedSites = new Map();     // siteId -> reason
     this.pagesBySite = {};            // siteId -> page loads attempted
+    this.disabledReasons = {};
+    if (options.workingOnly) {
+      const probeFile = path.join(this.outDir, 'probe-live', 'working.json');
+      let working = new Set();
+      try {
+        const rows = JSON.parse(fs.readFileSync(probeFile, 'utf8'));
+        working = new Set(rows.filter((r) => r.status === 'Working').map((r) => r.source));
+      } catch { /* no probe yet */ }
+      for (const id of [...this.siteIds]) {
+        const label = this.siteMap[id].label;
+        if (!working.has(label)) {
+          this.disabledReasons[id] = working.size
+            ? 'Live probe did not return real companies for this source.'
+            : 'No live probe result yet. Run npm run probe:live first.';
+        }
+      }
+      this.siteIds = this.siteIds.filter((id) => !this.disabledReasons[id]);
+    }
     this.jobs = this.buildJobs();
     this.done = 0;
     this.unique = 0;
@@ -131,6 +154,13 @@ export class ScrapeRun {
     this.sourceDupes = {};
     this.sourceReasons = {};
     this.remainingTarget = this.limit;
+    this.dbLost = false;
+    this.round = 1;
+    this.sourceProgress = {};
+    this.queue = new DurableQueue(path.join(this.outDir, 'db-queue.jsonl'));
+    this.needsReview = 0;
+    this.rejected = 0;
+    this.activeCount = 0;
   }
 
   async connectRegistry() {
@@ -175,6 +205,24 @@ export class ScrapeRun {
   }
 
   stop() { this.stopRequested = true; if (this.state === 'running') this.state = 'stopping'; }
+
+  planPath() { return path.join(this.outDir, 'run-plan.json'); }
+
+  savePlan(state) {
+    const rounds = planRounds(this.cities.map((c) => c.name), this.opts.citiesPerRound || 4);
+    fs.mkdirSync(this.outDir, { recursive: true });
+    fs.writeFileSync(this.planPath(), JSON.stringify({
+      state,
+      runId: this.runId,
+      round: this.round,
+      rounds,
+      sites: this.siteIds,
+      cities: this.cities.map((c) => c.name),
+      pages: this.opts.pages,
+      sourceProgress: this.sourceProgress,
+      updatedAt: new Date().toISOString()
+    }, null, 2));
+  }
 
   /* ---------------------------- planning ---------------------------- */
   buildJobs() {
@@ -369,8 +417,8 @@ export class ScrapeRun {
         if (lastStatus === 429) {
           this.stats.blocked++;
           return {
-            found: [], usedUrl, status: lastStatus, blocked: true,
-            pauseReason: 'rate limited (HTTP 429) after retries'
+            found: [], usedUrl, status: lastStatus, blocked: false, rateLimited: true,
+            error: 'rate limited'
           };
         }
 
@@ -420,7 +468,8 @@ export class ScrapeRun {
         name: f.name, strategy: f.strategy, source: site.label,
         city: f.city || city.name, category, url: usedUrl,
         phone: f.phone || '', email: f.email || '', website: f.website || '',
-        address: f.address || '', source_url: f.source_url || usedUrl
+        address: f.address || '', source_url: f.source_url || usedUrl,
+        open: !!f.open, open_status: f.open_status || '', status: f.status || ''
       }));
       for (const r of rows) {
         this.rawRows.push(r);
@@ -449,17 +498,54 @@ export class ScrapeRun {
   }
 
   /* ------------------------------ output ------------------------------ */
+  async dbCall(fn, queued) {
+    try {
+      return await withDbRetry(fn);
+    } catch (err) {
+      if (!isDatabaseError(err)) throw err;
+      this.dbLost = true;
+      this.dbError = err.message;
+      if (queued) this.queue.append(queued);
+      this.log('warn', 'Database connection lost, retrying');
+      return null;
+    }
+  }
+
+  async flushQueue() {
+    if (!this.registry) return;
+    const pending = this.queue.readAll();
+    if (!pending.length) {
+      this.dbLost = false;
+      return;
+    }
+    const left = [];
+    for (const item of pending) {
+      try {
+        if (item.kind === 'lead') await this.registry.saveLead(item.record, item.opts || {});
+        else if (item.kind === 'review') await this.registry.saveReview(item.record);
+        else if (item.kind === 'reject') await this.registry.saveRejected(item.record);
+      } catch (err) {
+        if (isDatabaseError(err)) left.push(item);
+      }
+    }
+    this.queue.replaceAll(left);
+    if (!left.length) this.dbLost = false;
+  }
+
   async persistRows(siteId, site, rows) {
-    if (!this.registry) return { created: 0, duplicates: 0 };
+    if (!this.registry && !this.queue) return { created: 0, duplicates: 0 };
     let created = 0;
     let duplicates = 0;
     for (const row of rows) {
-      const name = cleanName(row.name);
-      if (isJunk(name)) {
-        await this.registry.saveRejected({
-          name: name || row.name, city: row.city, source: site.label,
-          reason: 'The name looks like page furniture or junk.', decision: 'reject'
-        });
+      const cleaned = cleanCompanyDisplayName(row.name);
+      const name = cleaned.rejected ? '' : cleaned.name;
+      if (!name || isJunk(name)) {
+        const rec = {
+          name: name || row.name, raw_name: cleaned.raw_name, city: row.city, source: site.label,
+          reason: cleaned.reason || 'The name looks like page furniture or junk.', decision: 'reject'
+        };
+        this.rejected++;
+        if (this.registry) await this.dbCall(() => this.registry.saveRejected(rec), { kind: 'reject', record: rec });
         continue;
       }
       const re = isRealEstateName(name);
@@ -467,50 +553,45 @@ export class ScrapeRun {
       const classified = classifyLead(name, row);
       if (classified.decision !== 'company') {
         if (classified.decision === 'review') {
-          await this.registry.saveReview({
-            name, city: row.city, source: site.label,
-            phone: row.phone, website: row.website, reason: classified.reason
-          });
+          const rec = { name, raw_name: cleaned.raw_name, city: row.city, source: site.label, phone: row.phone, website: row.website, reason: classified.reason };
+          this.needsReview++;
+          if (this.registry) await this.dbCall(() => this.registry.saveReview(rec), { kind: 'review', record: rec });
         } else {
-          await this.registry.saveRejected({
-            name, city: row.city, source: site.label,
-            reason: classified.reason, decision: classified.decision
-          });
+          const rec = { name, raw_name: cleaned.raw_name, city: row.city, source: site.label, reason: classified.reason, decision: classified.decision };
+          this.rejected++;
+          if (this.registry) await this.dbCall(() => this.registry.saveRejected(rec), { kind: 'reject', record: rec });
         }
         continue;
       }
       const entity = 'company';
 
-      const existing = await this.registry.findExisting({
-        company_name: name, phone: row.phone, website: row.website, city: row.city
-      });
-      if (existing.lead) {
-        // Already known: fill empty fields, record the extra source, skip detail lookups.
-        await this.registry.saveLead({
-          company_name: name,
-          phone: row.phone,
-          email: row.email,
-          website: row.website,
-          address: row.address,
-          city: row.city,
-          category: row.category,
-          source: site.label,
-          source_id: siteId,
-          source_url: row.source_url || row.url,
-          entity_type: entity,
-          keyword_match: re
-        }, { countUsage: false });
-        duplicates++;
-        this.sourceDupes[siteId] = (this.sourceDupes[siteId] || 0) + 1;
+      let websiteCheck = null;
+      if (row.website && this.opts.checkWebsites !== false && !this.opts.probe) {
+        websiteCheck = await checkWebsite(row.website, { name, city: row.city });
+      } else if (row.website && this.opts.websiteChecker) {
+        websiteCheck = await this.opts.websiteChecker(row.website, { name, city: row.city });
+      }
+      const activity = assessActivity({ ...row, name }, row.city, { websiteCheck });
+      if (activity.lead_status === 'Rejected') {
+        const rec = { name, raw_name: cleaned.raw_name, city: row.city, source: site.label, reason: activity.reason, decision: 'reject' };
+        this.rejected++;
+        if (this.registry) await this.dbCall(() => this.registry.saveRejected(rec), { kind: 'reject', record: rec });
+        continue;
+      }
+      if (activity.lead_status !== 'Active') {
+        const rec = {
+          name, raw_name: cleaned.raw_name, city: row.city, source: site.label,
+          phone: row.phone, website: row.website, address: row.address,
+          reason: activity.reason, proof_url: activity.proof_url, checked_at: activity.checked_at
+        };
+        this.needsReview++;
+        if (this.registry) await this.dbCall(() => this.registry.saveReview(rec), { kind: 'review', record: rec });
         continue;
       }
 
-      if (Number.isFinite(this.limit) && await this.registry.countLeads() >= this.limit && this.opts.limitCountsRegistry) {
-        break;
-      }
-
-      const result = await this.registry.saveLead({
+      const lead = {
         company_name: name,
+        raw_name: cleaned.raw_name,
         phone: row.phone,
         email: row.email,
         website: row.website,
@@ -522,17 +603,50 @@ export class ScrapeRun {
         source_url: row.source_url || row.url,
         collected_at: new Date().toISOString(),
         entity_type: entity,
-        keyword_match: re
-      });
+        keyword_match: re,
+        lead_status: 'Active',
+        proof_url: activity.proof_url,
+        checked_at: activity.checked_at
+      };
+
+      if (!this.registry) {
+        this.queue.append({ kind: 'lead', record: lead });
+        continue;
+      }
+
+      if (this.registry) {
+        const settings = await this.dbCall(() => this.registry.getSettings(siteId));
+        if (settings && (this.sourceRunNew[siteId] || 0) >= settings.perRunLimit) break;
+      }
+
+      const existing = await this.dbCall(() => this.registry.findExisting(lead));
+      if (existing?.lead) {
+        await this.dbCall(() => this.registry.saveLead(lead, { countUsage: false }), { kind: 'lead', record: lead, opts: { countUsage: false } });
+        duplicates++;
+        this.sourceDupes[siteId] = (this.sourceDupes[siteId] || 0) + 1;
+        continue;
+      }
+
+      const result = await this.dbCall(() => this.registry.saveLead(lead), { kind: 'lead', record: lead });
+      if (!result) {
+        created++;
+        this.sourceRunNew[siteId] = (this.sourceRunNew[siteId] || 0) + 1;
+        this.activeCount++;
+        continue;
+      }
       if (result.duplicate) {
         duplicates++;
         this.sourceDupes[siteId] = (this.sourceDupes[siteId] || 0) + 1;
       } else if (result.created) {
         created++;
+        this.activeCount++;
         this.sourceRunNew[siteId] = (this.sourceRunNew[siteId] || 0) + 1;
       }
     }
-    this.unique = await this.registry.countLeads();
+    if (this.registry) {
+      const n = await this.dbCall(() => this.registry.countLeads());
+      if (n != null) this.unique = n;
+    }
     this.remainingTarget = Number.isFinite(this.limit) ? Math.max(0, this.limit - this.newThisRun()) : Infinity;
     return { created, duplicates };
   }
@@ -546,14 +660,7 @@ export class ScrapeRun {
       const list = refine(this.rawRows, { strict: this.opts.strict, include: this.include });
       return Number.isFinite(this.limit) ? list.slice(0, this.limit) : list;
     }
-    const fromRegistry = await this.registry.listLeads();
-    if (fromRegistry.length) {
-      return Number.isFinite(this.limit) && this.opts.limitCountsRegistry
-        ? fromRegistry.slice(0, this.limit)
-        : fromRegistry;
-    }
-    const list = refine(this.rawRows, { strict: this.opts.strict, include: this.include });
-    return Number.isFinite(this.limit) ? list.slice(0, this.limit) : list;
+    return (await this.registry.listLeads()).filter((c) => !c.lead_status || c.lead_status === 'Active');
   }
 
   async flushRawToDb() {
@@ -634,6 +741,7 @@ export class ScrapeRun {
       this.log('info', `Resumed ${prior.length} raw rows from a previous run.`);
     }
     this.rawLog = new RawLog(path.join(this.outDir, 'raw.jsonl'));
+    this.savePlan('running');
 
     if (this.useDb) {
       try {
@@ -658,11 +766,17 @@ export class ScrapeRun {
       browser = await launchBrowser({ headful: this.opts.headful, proxy: this.opts.proxy });
       const globalSem = new Semaphore(this.opts.globalConcurrency);
 
-      const jobsBySite = new Map(this.siteIds.map((id) => [id, []]));
-      for (const job of this.jobs) jobsBySite.get(job.siteId)?.push(job);
+      const allRounds = planRounds(this.cities.map((c) => c.name), this.opts.citiesPerRound || 4);
+      this.totalRounds = allRounds.length || 1;
+      let startRound = 1;
+      if (this.opts.resume) {
+        try {
+          const plan = JSON.parse(fs.readFileSync(this.planPath(), 'utf8'));
+          if (plan.round) startRound = Math.max(1, plan.round);
+        } catch { /* no saved plan */ }
+      }
 
-      const runSite = async (siteId) => {
-        const jobs = jobsBySite.get(siteId) || [];
+      const runSite = async (siteId, jobs) => {
         const settings = this.registry ? await this.registry.getSettings(siteId) : { enabled: true };
         await this.markSource(siteId, settings.enabled ? 'Running' : 'Completed',
           settings.enabled ? 'Collecting companies.' : 'This source is turned off.');
@@ -704,18 +818,34 @@ export class ScrapeRun {
               continue;
             }
 
+            const cityKey = `${siteId}|${job.city.name}|${job.category}`;
+            if (this.exhaustedCities?.has(cityKey) && job.page > 1) {
+              this.stats.skipped++;
+              await this.recordJob(job, { found: [], skipped: true }, 'skipped (city had fewer pages)');
+              continue;
+            }
+
             this.pagesBySite[siteId] = (this.pagesBySite[siteId] || 0) + 1;
             const res = await globalSem.run(() => this.scrapeJob(ctx, job));
+            if (!res.error && !res.blocked && !res.rateLimited && (!res.found || res.found.length === 0)) {
+              (this.exhaustedCities ||= new Set()).add(cityKey);
+            }
 
             if (this.registry) await this.registry.saveCursor(siteId, this.searchKey, {
               category: job.category, city: job.city.name, page: job.page, jobIndex: i + 1
             });
 
-            if (res.blocked) {
+            if (res.rateLimited) {
+              const limiter = await this.limiterFor(siteId);
+              limiter.concurrency = 1;
+              await this.markSource(siteId, 'Running', 'This source asked us to slow down. It is now using one request at a time.');
+            } else if (res.blocked) {
               this.pauseSite(siteId, res.pauseReason || 'captcha or block page');
               await this.markSource(siteId, 'Blocked', plainReason(res.pauseReason || 'captcha or block page'));
-            } else if (res.error) {
+            } else if (res.error && !/database|mongo|ssl|tls|ECONNRESET|secureConnect/i.test(res.error)) {
               await this.markSource(siteId, 'Error', `This source hit a problem: ${res.error}`);
+            } else if (this.dbLost) {
+              await this.markSource(siteId, 'Running', 'Database connection lost, retrying');
             }
 
             const after = await this.skipReason(siteId);
@@ -742,21 +872,41 @@ export class ScrapeRun {
 
         if (!this.pausedSites.has(siteId) && this.sourceReasons[siteId]?.status === 'Running') {
           await this.markSource(siteId, 'Completed', 'This source finished its pages.');
-          if (this.registry) await this.registry.clearCursor(siteId, this.searchKey);
         }
       };
 
-      await Promise.all(this.siteIds.map((id) => runSite(id).catch(async (err) => {
-        this.pauseSite(id, err.message.split('\n')[0]);
-        await this.markSource(id, 'Error', `This source stopped after an error. The other sources kept going.`);
-        this.log('error', `${id} crashed: ${err.message.split('\n')[0]}`);
-      })));
+      for (let r = startRound; r <= this.totalRounds && !this.stopRequested; r++) {
+        this.round = r;
+        this.pagesBySite = {};
+        const roundNames = new Set(allRounds[r - 1] || this.cities.map((c) => c.name));
+        const jobsBySite = new Map(this.siteIds.map((id) => [id, []]));
+        for (const job of this.jobs) {
+          if (roundNames.has(job.city.name) || job.site.national) jobsBySite.get(job.siteId)?.push(job);
+        }
+        this.log('info', `Round ${r} of ${this.totalRounds}: ${[...roundNames].join(', ')}`);
+        this.savePlan('running');
+        await Promise.all(this.siteIds.map((id) => runSite(id, jobsBySite.get(id) || []).catch(async (err) => {
+          if (isDatabaseError(err)) {
+            this.dbLost = true;
+            await this.markSource(id, 'Running', 'Database connection lost, retrying');
+            this.log('warn', 'Database connection lost, retrying');
+            return;
+          }
+          this.pauseSite(id, err.message.split('\n')[0]);
+          await this.markSource(id, 'Error', `This source stopped after an error. The other sources kept going.`);
+          this.log('error', `${id} crashed: ${err.message.split('\n')[0]}`);
+        })));
+        this.savePlan(r < this.totalRounds ? 'running' : 'done');
+        if (r < this.totalRounds) this.log('info', `Round ${r} saved. Starting round ${r + 1}.`);
+      }
       await browser.close().catch(() => {});
       await this.rawLog.close();
 
       const companies = await this.emitFiles();
       this.state = this.stopRequested && this.done < this.jobs.length ? 'stopped' : 'done';
       await this.saveToDb(companies, this.state);
+      await this.flushQueue();
+      this.savePlan(this.state);
       this.finishedAt = Date.now();
       const stillGoing = this.siteIds.filter((id) => !this.pausedSites.has(id));
       if (!stillGoing.length) {

@@ -175,6 +175,7 @@ const routes = {
       include: Array.isArray(body.include) && body.include.length ? body.include : ['company'],
       probe: !!body.probe,
       resume: !!body.resume,
+      workingOnly: !!body.workingOnly,
       keyword: body.keyword || '',
       delaysExplicit: body.minDelayMs != null || body.maxDelayMs != null || body.delay != null,
       out: OUT
@@ -199,6 +200,22 @@ const routes = {
     runs: [...runs.values()].map((r) => ({ id: r.id, ...r.run.progress() })),
     activeId: activeRun()?.id || null
   }),
+
+  'POST /api/resume': async (req, res) => {
+    if (activeRun()) return json(res, 409, { error: 'A scrape is already running. Stop it first.' });
+    const planFile = path.join(OUT, 'run-plan.json');
+    if (!fs.existsSync(planFile)) return json(res, 404, { error: 'No saved run to resume.' });
+    const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+    const entry = register(new ScrapeRun({
+      sites: (plan.sites || []).join(',') || 'all',
+      cities: plan.cities || null,
+      pages: plan.pages,
+      resume: true,
+      out: OUT
+    }));
+    entry.run.run().catch(() => {});
+    json(res, 202, { id: entry.id, resumed: true, progress: entry.run.progress() });
+  },
 
   'POST /api/stop': (req, res) => {
     const a = activeRun();
@@ -302,7 +319,28 @@ const routes = {
 
   'GET /api/status': async (req, res) => {
     const labels = Object.fromEntries(SITE_IDS.map((id) => [id, SITES[id].label]));
-    json(res, 200, await (await registry()).statusSnapshot(SITE_IDS, labels));
+    try {
+      const snap = await (await registry()).statusSnapshot(SITE_IDS, labels);
+      try {
+        const plan = JSON.parse(fs.readFileSync(path.join(OUT, 'run-plan.json'), 'utf8'));
+        snap.currentRound = plan.round || null;
+        snap.totalRounds = Array.isArray(plan.rounds) ? plan.rounds.length : null;
+      } catch { /* no plan yet */ }
+      json(res, 200, snap);
+    } catch (err) {
+      json(res, 200, {
+        degraded: true,
+        message: 'Database connection lost, retrying',
+        totalUniqueCompanies: 0,
+        currentRound: null,
+        sources: SITE_IDS.map((id) => ({
+          id, label: SITES[id].label, status: 'Running',
+          message: 'Database connection lost, retrying',
+          currentCity: '', page: 0, citiesDone: 0, citiesTotal: 0,
+          activeCompanies: 0, needsReview: 0, duplicatesSkipped: 0, rejected: 0
+        }))
+      });
+    }
   },
 
   'GET /api/source-settings': async (req, res) => {
@@ -416,6 +454,23 @@ server.listen(PORT, () => {
   console.log(`Scraper API listening on http://localhost:${PORT}`);
   console.log(`Output directory: ${OUT}`);
   console.log(`Storage: ${storageMode()}${dbEnabled() ? ` (database ${process.env.MONGODB_DB || 'from URI'})` : ' (files only)'}`);
+  const planFile = path.join(OUT, 'run-plan.json');
+  if (fs.existsSync(planFile)) {
+    try {
+      const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+      if (plan.state === 'running' || plan.state === 'stopping') {
+        console.log('A saved run was interrupted. Resuming from the saved position.');
+        const entry = register(new ScrapeRun({
+          sites: (plan.sites || []).join(',') || 'all',
+          cities: plan.cities || null,
+          pages: plan.pages,
+          resume: true,
+          out: OUT
+        }));
+        entry.run.run().catch(() => {});
+      }
+    } catch { /* ignore a broken plan file */ }
+  }
 });
 
 for (const signal of ['SIGINT', 'SIGTERM']) {

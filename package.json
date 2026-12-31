@@ -21,7 +21,10 @@
     "postinstall": "playwright install chromium",
     "db:import": "node src/migrate.js",
     "db:stats": "node src/migrate.js --stats",
-    "migrate": "node src/migrate.js --dry-run"
+    "migrate": "node src/migrate.js --dry-run",
+    "db:clear": "node src/db-clear.js",
+    "test:live": "node src/test-live.js",
+    "resume": "node src/index.js --resume"
   },
   "dependencies": {
     "mongodb": "^7.10.1",

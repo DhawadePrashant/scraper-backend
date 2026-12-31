@@ -1,5 +1,6 @@
 /** Cleaning + relevance gating for scraped company names. */
 import { classifyLead } from './classify.js';
+import { cleanCompanyDisplayName } from './clean-name.js';
 
 const NAMED_ENTITIES = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' '
@@ -38,7 +39,7 @@ const JUNK_PATTERNS = [
   /^(real estate (agents?|dealers?|brokers?|consultants?|companies|developers?|builders?)( in| near)?.*)$/i,
   /^(top|best|list of|find|search)\b.{0,60}(in|near)\b/i,
   /^\d+[\d,.\s]*$/,                      // pure numbers
-  /^[^a-zA-Z]+$/,                        // no letters at all
+  /^[^\p{L}]+$/u,                        // no letters at all
   /^(\+?\d[\d\s\-()]{6,})$/,             // phone numbers
   /@/,                                   // emails
   /^https?:/i,
@@ -70,22 +71,8 @@ const TRAILING_NOISE = [
 
 export function cleanName(raw) {
   if (!raw) return '';
-  let s = decodeHtmlEntities(String(raw))
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')   // zero-width chars
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  s = s.replace(/^\s*\d{1,3}\s*[.)\-]\s+/, '');      // "12. Acme Realty"
-  s = s.replace(/^["'“”‘’`]+|["'“”‘’`]+$/g, '');
-  s = s.replace(/^[\s,;:|]+|[\s,;:|]+$/g, '');
-  for (const re of TRAILING_NOISE) s = s.replace(re, '').trim();
-  s = s.replace(/\s*[-–,|]\s*$/, '').trim();
-
-  // Collapse ALL CAPS of 4+ words into Title Case for readability, keep acronyms.
-  if (s.length > 6 && s === s.toUpperCase() && /[A-Z]{3,}/.test(s)) {
-    s = s.toLowerCase().replace(/\b([a-z])/g, (m, c) => c.toUpperCase());
-  }
-  return s.trim();
+  const cleaned = cleanCompanyDisplayName(raw);
+  return cleaned.rejected ? '' : cleaned.name;
 }
 
 export function isOffIndustry(name) {
@@ -94,7 +81,7 @@ export function isOffIndustry(name) {
 
 export function isJunk(name) {
   if (!name || name.length < 3 || name.length > 100) return true;
-  const letters = (name.match(/[a-zA-Z]/g) || []).length;
+  const letters = (name.match(/\p{L}/gu) || []).length;
   if (letters < 3) return true;
   if (name.split(/\s+/).length > 12) return true;              // sentence, not a name
   if (/[.!?]$/.test(name) && name.split(/\s+/).length > 6) return true;

@@ -302,10 +302,14 @@ export function docToLead(doc) {
     entity_type: doc.entity_type || 'unknown',
     keyword_match: doc.keyword_match === true || doc.keyword_match === 'yes',
     possible_duplicate: !!doc.possible_duplicate,
-    hits: doc.hits || doc.times_seen || 1,
-    cleaned_name: doc.cleaned_name || cleanCompanyName(name)
-  };
-}
+      hits: doc.hits || doc.times_seen || 1,
+      cleaned_name: doc.cleaned_name || cleanCompanyName(name),
+      raw_name: doc.raw_name || '',
+      lead_status: doc.lead_status || '',
+      proof_url: doc.proof_url || '',
+      checked_at: doc.checked_at || ''
+    };
+  }
 
 export function normalizeRecord(input = {}) {
   const company_name = collapseSpaces(input.company_name || input.company || input.name);
@@ -329,7 +333,11 @@ export function normalizeRecord(input = {}) {
     source_url: emptyToNull(input.source_url || input.url),
     collected_at: input.collected_at || new Date().toISOString(),
     entity_type: input.entity_type || 'company',
-    keyword_match: !!input.keyword_match
+    keyword_match: !!input.keyword_match,
+    raw_name: input.raw_name || null,
+    lead_status: input.lead_status || null,
+    proof_url: input.proof_url || null,
+    checked_at: input.checked_at || null
   };
 }
 
@@ -496,7 +504,14 @@ export class Registry {
         status: runtime.status || 'Completed',
         message: runtime.message || (settings.enabled ? 'Idle.' : 'This source is turned off.'),
         newCompanies: runtime.new_companies || 0,
+        activeCompanies: runtime.active_companies || runtime.new_companies || 0,
+        needsReview: runtime.needs_review || 0,
         duplicatesSkipped: runtime.duplicates_skipped || 0,
+        rejected: runtime.rejected || 0,
+        currentCity: runtime.current_city || '',
+        page: runtime.page || 0,
+        citiesDone: runtime.cities_done || 0,
+        citiesTotal: runtime.cities_total || 0,
         limitUsed: await this.usageToday(id),
         limitTotal: settings.dailyLimit,
         nextResetAt: runtime.next_reset_at || nextResetIst(),
@@ -506,6 +521,8 @@ export class Registry {
     }
     return {
       totalUniqueCompanies: await this.countLeads(),
+      needsReview: (await this.listReview(10000)).length,
+      rejected: (await this.listRejected(10000)).length,
       possibleDuplicates: (await this.listPossibleDuplicates()).length,
       sources
     };
@@ -611,7 +628,11 @@ export class Registry {
       possible_duplicate: !!similar,
       hits: 1,
       times_seen: 1,
-      registry_normalized: true
+      registry_normalized: true,
+      raw_name: record.raw_name,
+      lead_status: record.lead_status,
+      proof_url: record.proof_url,
+      checked_at: record.checked_at
     };
     if (!insertDoc.phone_norm) { delete insertDoc.phone_norm; delete insertDoc.phone; }
     if (!insertDoc.website_domain) delete insertDoc.website_domain;

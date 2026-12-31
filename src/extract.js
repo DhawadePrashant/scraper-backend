@@ -37,7 +37,9 @@ export async function extractCompanies(page, adapter) {
           website: extra.website || '',
           address: extra.address || '',
           city: extra.city || '',
-          source_url: extra.source_url || ''
+          source_url: extra.source_url || '',
+          open: !!extra.open,
+          open_status: extra.open_status || ''
         });
       }
     };
@@ -61,12 +63,16 @@ export async function extractCompanies(page, adapter) {
         .find((href) => !/facebook|instagram|justdial|indiamart|sulekha|tradeindia|google|youtube/i.test(href));
       const addr = card.querySelector('[class*="address"], [class*="Address"], ._address, .ag_location, [itemprop="address"]');
       const link = el.closest('a') || card.querySelector('a[href]');
+      const cardText = (card.innerText || card.textContent || '').replace(/\s+/g, ' ');
+      const open = /(open now|open|operational)/i.test(cardText) && !/(permanently closed|struck off|dissolved)/i.test(cardText);
       return {
         phone: tel ? (tel.getAttribute('href') || '').replace(/^tel:/i, '') : '',
         email: mail ? (mail.getAttribute('href') || '').replace(/^mailto:/i, '').split('?')[0] : '',
         website: web || '',
         address: addr ? (addr.getAttribute('data-tooltip') || addr.textContent || '').replace(/\s+/g, ' ').trim() : '',
-        source_url: link?.href || ''
+        source_url: link?.href || '',
+        open,
+        open_status: open ? 'Open' : ''
       };
     };
 

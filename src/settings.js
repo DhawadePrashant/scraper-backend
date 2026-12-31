@@ -15,11 +15,12 @@ function envInt(name, fallback) {
 }
 
 export const SCRAPE_DEFAULTS = {
-  pages: envInt('SCRAPE_PAGES', 2),
-  concurrency: envInt('SCRAPE_CONCURRENCY', 1),
+  pages: envInt('SCRAPE_PAGES', 5),
+  concurrency: envInt('SCRAPE_CONCURRENCY', 2),
   minDelayMs: envInt('SCRAPE_MIN_DELAY_MS', 2500),
   maxDelayMs: envInt('SCRAPE_MAX_DELAY_MS', 5500),
-  maxPagesPerSource: envInt('SCRAPE_MAX_PAGES_PER_SOURCE', 500),
+  maxPagesPerSource: envInt('SCRAPE_MAX_PAGES_PER_SOURCE', 20),
+  citiesPerRound: envInt('SCRAPE_CITIES_PER_ROUND', 4),
   maxRetries: envInt('SCRAPE_MAX_RETRIES', 3),
   globalConcurrency: envInt('SCRAPE_GLOBAL_CONCURRENCY', 4),
   delay: null
@@ -53,7 +54,7 @@ export function normalizeScrapeOptions(input = {}) {
   const concurrency = clamp(
     toInt(input.concurrency, SCRAPE_DEFAULTS.concurrency),
     1,
-    4
+    3
   );
 
   const hasMin = present(input.minDelayMs);
@@ -102,7 +103,9 @@ export function normalizeScrapeOptions(input = {}) {
     maxPagesPerSource,
     maxRetries,
     globalConcurrency,
-    delay: minDelayMs
+    delay: minDelayMs,
+    citiesPerRound: clamp(toInt(input.citiesPerRound, SCRAPE_DEFAULTS.citiesPerRound), 1, 10),
+    pagesPerCity: pages
   };
 }
 
@@ -115,6 +118,8 @@ export function publicDefaults() {
     maxDelayMs: SCRAPE_DEFAULTS.maxDelayMs,
     maxPagesPerSource: SCRAPE_DEFAULTS.maxPagesPerSource,
     maxRetries: SCRAPE_DEFAULTS.maxRetries,
-    globalConcurrency: SCRAPE_DEFAULTS.globalConcurrency
+    globalConcurrency: SCRAPE_DEFAULTS.globalConcurrency,
+    citiesPerRound: SCRAPE_DEFAULTS.citiesPerRound,
+    pagesPerCity: SCRAPE_DEFAULTS.pages
   };
 }

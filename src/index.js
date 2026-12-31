@@ -111,6 +111,7 @@ const run = new ScrapeRun({
   headful: !!args.headful,
   proxy: args.proxy || null,
   resume: !!args.resume,
+  workingOnly: !!args['working-only'] || !!args.workingOnly,
   out: OUT
 });
 

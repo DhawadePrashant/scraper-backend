@@ -46,16 +46,14 @@ export function decodeHtmlEntities(value) {
   });
 }
 
-/** Lowercase, strip punctuation, drop legal endings such as Pvt Ltd / LLP. */
+/** Lowercase duplicate key. Display cleaning happens first in clean-name.js. */
 export function cleanCompanyName(name) {
-  let s = collapseSpaces(decodeHtmlEntities(name).replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')).toLowerCase();
+  let s = collapseSpaces(decodeHtmlEntities(name)).toLowerCase();
   s = s.replace(/&/g, ' and ');
-  s = s.replace(/[^a-z0-9\s]/g, ' ');
+  s = s.replace(/[.'’‘`]/g, '');
+  s = s.replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ');
   s = collapseSpaces(s);
   for (const re of LEGAL_ENDINGS) s = s.replace(re, ' ');
-  s = collapseSpaces(s);
-  // "A.B.C." becomes "a b c"; join those initials so it matches "ABC".
-  s = s.replace(/\b(?:[a-z0-9]\s+){1,}[a-z0-9]\b/g, (m) => m.replace(/\s+/g, ''));
   return collapseSpaces(s);
 }
 

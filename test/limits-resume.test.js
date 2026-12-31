@@ -13,8 +13,13 @@ import { getRegistry, closeRegistry } from '../src/db.js';
 import { writeJSON } from '../src/store.js';
 import { startTestMongo, stopTestMongo } from './setup-mongo.js';
 
-function listingPage(names) {
-  const items = names.map((n) => `<div class="company-name">${n}</div>`).join('\n');
+function listingPage(names, city = 'thane') {
+  const phoneFor = (n) => {
+    let h = 0;
+    for (const ch of n) h = (h * 33 + ch.charCodeAt(0)) >>> 0;
+    return '8' + String(h % 1000000000).padStart(9, '0');
+  };
+  const items = names.map((n) => `<div class="company-name"><span class="nm">${n}</span><a href="tel:${phoneFor(n)}">call</a><span class="address">12 MG Road, ${city}</span><span class="open">Open</span></div>`).join('\n');
   return `<!doctype html><html><head><title>Agents</title></head><body>${items}</body></html>`;
 }
 
@@ -41,7 +46,7 @@ describe('per-source limits, resume and isolation', () => {
       res.end(listingPage([
         `${src} ${city} Page${page} Realty Pvt Ltd`,
         `${src} ${city} Page${page} Associates`
-      ]));
+      ], city));
     });
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     port = server.address().port;
@@ -61,7 +66,7 @@ describe('per-source limits, resume and isolation', () => {
         waitFor: 'domcontentloaded',
         scroll: false,
         noHeuristic: true,
-        selectors: ['.company-name'],
+        selectors: ['.company-name .nm'],
         categories: {
           agents: [(c, p) => `http://127.0.0.1:${port}/alpha?city=${c.slug}&page=${p}`]
         }
@@ -72,7 +77,7 @@ describe('per-source limits, resume and isolation', () => {
         waitFor: 'domcontentloaded',
         scroll: false,
         noHeuristic: true,
-        selectors: ['.company-name'],
+        selectors: ['.company-name .nm'],
         categories: {
           agents: [(c, p) => kind === 'crash'
             ? `http://127.0.0.1:${port}/crash?city=${c.slug}&page=${p}`
@@ -100,6 +105,7 @@ describe('per-source limits, resume and isolation', () => {
       sites: 'alpha,beta',
       cities: ['Thane'],
       pages: 3,
+      concurrency: 1,
       minDelayMs: 15,
       maxDelayMs: 25,
       maxRetries: 0,
