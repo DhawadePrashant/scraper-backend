@@ -107,8 +107,17 @@ export class ScrapeRun {
     this.include = (o.include || DEFAULTS.include).filter((t) => ENTITY_TYPES.includes(t));
     this.limit = Number.isFinite(o.limit) ? o.limit : Infinity;
 
+    this.cursorMismatch = false;
     this.rawRows = [];
     this.runId = options.runId || randomUUID();
+    this.resumePlan = null;
+    if (options.resume) {
+      try {
+        const planFile = path.join(this.outDir, 'run-plan.json');
+        this.resumePlan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+        if (!options.runId && this.resumePlan.runId) this.runId = this.resumePlan.runId;
+      } catch { /* no saved plan */ }
+    }
     this.useDb = dbEnabled();
     this.dbQueue = [];
     this.dbRawWritten = 0;
@@ -223,6 +232,7 @@ export class ScrapeRun {
       sites: this.siteIds,
       cities: this.cities.map((c) => c.name),
       pages: this.opts.pages,
+      categories: this.wantedCats,
       sourceProgress: this.sourceProgress,
       updatedAt: new Date().toISOString()
     }, null, 2));
@@ -861,6 +871,7 @@ export class ScrapeRun {
       this.log('info', `Resumed ${prior.length} raw rows from a previous run.`);
     }
     this.rawLog = new RawLog(path.join(this.outDir, 'raw.jsonl'));
+    if (this.opts.resume && this.resumePlan?.round) this.round = Math.max(1, this.resumePlan.round);
     this.savePlan('running');
 
     if (this.useDb) {
@@ -888,15 +899,14 @@ export class ScrapeRun {
 
       const allRounds = planRounds(this.cities.map((c) => c.name), this.opts.citiesPerRound || 4);
       this.totalRounds = allRounds.length || 1;
-      let startRound = 1;
-      if (this.opts.resume) {
-        try {
-          const plan = JSON.parse(fs.readFileSync(this.planPath(), 'utf8'));
-          if (plan.round) startRound = Math.max(1, plan.round);
-        } catch { /* no saved plan */ }
+      const startRound = this.opts.resume ? Math.max(1, this.resumePlan?.round || this.round || 1) : 1;
+      this.round = startRound;
+      if (startRound > 1) {
+        const earlier = new Set(allRounds.slice(0, startRound - 1).flat());
+        this.done += this.jobs.filter((job) => earlier.has(job.city.name)).length;
       }
 
-      const runSite = async (siteId, jobs) => {
+      const runSite = async (siteId, jobs, roundNumber) => {
         const settings = this.registry ? await this.registry.getSettings(siteId) : { enabled: true };
         await this.markSource(siteId, settings.enabled ? 'Running' : 'Completed',
           settings.enabled ? 'Collecting companies.' : 'This source is turned off.');
@@ -906,11 +916,17 @@ export class ScrapeRun {
         }
 
         let startAt = 0;
-        if (this.opts.resume) {
+        if (this.opts.resume && roundNumber === startRound) {
           const saved = this.registry ? await this.registry.getCursor(siteId, this.searchKey) : null;
-          if (saved) {
-            startAt = Math.max(0, saved.job_index || 0);
-            this.log('info', `${siteId}: resuming from ${saved.city || 'saved city'} page ${saved.page || 1} (position ${startAt + 1} of ${jobs.length}).`);
+          if (saved && (!saved.round || saved.round === roundNumber)) {
+            const match = jobs.findIndex((job) => job.city.name === saved.city && job.category === saved.category && job.page === saved.page);
+            if (match >= 0) {
+              startAt = saved.job_index > match && saved.job_index <= jobs.length ? saved.job_index : match;
+              this.done += startAt;
+              this.log('info', `${siteId}: resuming round ${roundNumber} from ${saved.city} ${saved.category} page ${saved.page}.`);
+            } else {
+              this.log('warn', `${siteId}: saved cursor did not match this round. Starting the round from the first job.`);
+            }
           }
         }
 
@@ -929,9 +945,9 @@ export class ScrapeRun {
             const skip = await this.skipReason(siteId);
             if (skip) {
               this.stats.skipped++;
-              if (this.registry) await this.registry.saveCursor(siteId, this.searchKey, {
-                category: job.category, city: job.city.name, page: job.page, jobIndex: i
-              });
+            if (this.registry) await this.registry.saveCursor(siteId, this.searchKey, {
+              category: job.category, city: job.city.name, page: job.page, jobIndex: i, round: this.round
+            });
               const roundLimit = /maxPagesPerSource/i.test(skip);
               const limitHit = /limit reached|maxPagesPerSource/i.test(skip);
               await this.markSource(
@@ -958,7 +974,7 @@ export class ScrapeRun {
 
             this.noteProgress(siteId, job);
             if (this.registry) await this.registry.saveCursor(siteId, this.searchKey, {
-              category: job.category, city: job.city.name, page: job.page, jobIndex: i + 1
+              category: job.category, city: job.city.name, page: job.page, jobIndex: i + 1, round: this.round
             });
             await this.markSource(siteId, this.sourceReasons[siteId]?.status || 'Running', this.sourceReasons[siteId]?.message || 'Collecting companies.');
 
@@ -1022,7 +1038,7 @@ export class ScrapeRun {
         }
         this.log('info', `Round ${r} of ${this.totalRounds}: ${[...roundNames].join(', ')}`);
         this.savePlan('running');
-        await Promise.all(this.siteIds.map((id) => runSite(id, jobsBySite.get(id) || []).catch(async (err) => {
+        await Promise.all(this.siteIds.map((id) => runSite(id, jobsBySite.get(id) || [], r).catch(async (err) => {
           if (isDatabaseError(err)) {
             this.dbLost = true;
             await this.markSource(id, 'Running', 'Database connection lost, retrying');
@@ -1040,7 +1056,11 @@ export class ScrapeRun {
       await this.rawLog.close();
 
       const companies = await this.emitFiles();
-      this.state = this.stopRequested && this.done < this.jobs.length ? 'stopped' : 'done';
+      const attempted = this.stats.visited + (this.stats.skipped || 0);
+      const unfinished = this.done < this.jobs.length || this.cursorMismatch;
+      this.state = this.stopRequested || unfinished ? 'stopped' : 'done';
+      if (unfinished && !this.stopRequested) this.log('warn', `Run is incomplete (${this.done}/${this.jobs.length} jobs). Resume to continue.`);
+      void attempted;
       await this.saveToDb(companies, this.state);
       await this.flushQueue();
       this.savePlan(this.state);

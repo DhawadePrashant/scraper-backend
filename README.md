@@ -16,6 +16,17 @@ npm test             # throttle, retry, and local company-name scrape tests
 npm run probe:live -- --keyword "real estate agents" --city Thane --max 5
 npm run test:live -- --cities Thane,Pune --pages 1
 npm run resume
+```
+
+A crash, restart, or sleep leaves the plan `running`, and the server resumes that same run id on startup. A user Stop leaves the plan `stopped`. Resume that only with `POST /api/resume` or `npm run resume`.
+
+If a plan says `done` but some cities were never attempted, continue the remaining cities:
+
+```bat
+curl -X POST http://localhost:5174/api/scrape -H "Content-Type: application/json" -d "{\"onlyUnfinished\":true}"
+```
+
+`POST /api/resume` does the same when the saved plan is `done` but cursors show unfinished cities.
 npm run db:clear -- --yes
 ```
 

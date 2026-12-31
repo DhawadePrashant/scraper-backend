@@ -71,6 +71,27 @@ function register(run) {
 
 const activeRun = () => [...runs.values()].find((r) => r.run.state === 'running' || r.run.state === 'stopping');
 
+async function unfinishedCities() {
+  const planFile = path.join(OUT, 'run-plan.json');
+  if (!fs.existsSync(planFile)) return [];
+  const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+  const cities = plan.cities || [];
+  const pages = plan.pages || 1;
+  const db = await registry();
+  const left = new Set();
+  for (const siteId of plan.sites || []) {
+    const cursor = await db.db.collection('source_cursors').find({ source_id: siteId }).sort({ updated_at: -1 }).limit(1).next();
+    if (!cursor?.city) {
+      cities.forEach((c) => left.add(c));
+      continue;
+    }
+    const idx = cities.findIndex((c) => c.toLowerCase() === String(cursor.city).toLowerCase());
+    const start = idx < 0 ? 0 : ((cursor.page || 1) >= pages ? idx + 1 : idx);
+    cities.slice(start).forEach((c) => left.add(c));
+  }
+  return cities.filter((c) => left.has(c));
+}
+
 /* -------------------------------- helpers -------------------------------- */
 const json = (res, code, body) => {
   const payload = JSON.stringify(body);
@@ -165,9 +186,11 @@ const routes = {
     const body = await readBody(req);
 
     const pace = normalizeScrapeOptions(body);
+    let cities = Array.isArray(body.cities) && body.cities.length ? body.cities : null;
+    if (body.onlyUnfinished) cities = await unfinishedCities();
     const opts = {
       sites: Array.isArray(body.sites) && body.sites.length ? body.sites.join(',') : 'all',
-      cities: Array.isArray(body.cities) && body.cities.length ? body.cities : null,
+      cities,
       categories: Array.isArray(body.categories) && body.categories.length ? body.categories : null,
       ...pace,
       limit: body.limit ? Math.max(1, Number(body.limit)) : Infinity,
@@ -175,6 +198,7 @@ const routes = {
       include: Array.isArray(body.include) && body.include.length ? body.include : ['company'],
       probe: !!body.probe,
       resume: !!body.resume,
+      onlyUnfinished: !!body.onlyUnfinished,
       workingOnly: !!body.workingOnly,
       keyword: body.keyword || '',
       delaysExplicit: body.minDelayMs != null || body.maxDelayMs != null || body.delay != null,
@@ -206,15 +230,18 @@ const routes = {
     const planFile = path.join(OUT, 'run-plan.json');
     if (!fs.existsSync(planFile)) return json(res, 404, { error: 'No saved run to resume.' });
     const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
+    const unfinished = plan.state === 'done' ? await unfinishedCities() : [];
     const entry = register(new ScrapeRun({
       sites: (plan.sites || []).join(',') || 'all',
-      cities: plan.cities || null,
+      cities: unfinished.length ? unfinished : (plan.cities || null),
+      categories: plan.categories || null,
       pages: plan.pages,
-      resume: true,
+      resume: !unfinished.length,
+      runId: unfinished.length ? undefined : plan.runId,
       out: OUT
     }));
     entry.run.run().catch(() => {});
-    json(res, 202, { id: entry.id, resumed: true, progress: entry.run.progress() });
+    json(res, 202, { id: entry.run.runId, resumed: true, unfinishedCities: unfinished, progress: entry.run.progress() });
   },
 
   'POST /api/stop': (req, res) => {
@@ -458,16 +485,20 @@ server.listen(PORT, () => {
   if (fs.existsSync(planFile)) {
     try {
       const plan = JSON.parse(fs.readFileSync(planFile, 'utf8'));
-      if (plan.state === 'running' || plan.state === 'stopping') {
+      if (plan.state === 'running') {
         console.log('A saved run was interrupted. Resuming from the saved position.');
         const entry = register(new ScrapeRun({
           sites: (plan.sites || []).join(',') || 'all',
           cities: plan.cities || null,
+          categories: plan.categories || null,
           pages: plan.pages,
           resume: true,
+          runId: plan.runId,
           out: OUT
         }));
         entry.run.run().catch(() => {});
+      } else if (plan.state === 'stopped') {
+        console.log('A saved run was stopped. Resume it with POST /api/resume or npm run resume.');
       }
     } catch { /* ignore a broken plan file */ }
   }

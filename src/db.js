@@ -464,7 +464,7 @@ export class Registry {
   async saveCursor(sourceId, searchKey, cursor) {
     await this.db.collection('source_cursors').updateOne(
       { source_id: sourceId, search_key: searchKey },
-      { $set: { category: cursor.category || '', city: cursor.city || '', page: cursor.page || 1, job_index: cursor.jobIndex || 0, updated_at: new Date().toISOString() } },
+      { $set: { category: cursor.category || '', city: cursor.city || '', page: cursor.page || 1, job_index: cursor.jobIndex || 0, round: cursor.round || null, updated_at: new Date().toISOString() } },
       { upsert: true }
     );
   }
